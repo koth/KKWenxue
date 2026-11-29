@@ -103,19 +103,12 @@ fn db_err(e: rusqlite::Error) -> (StatusCode, String) {
 
 fn book_value(conn: &rusqlite::Connection, book: &db::BookRow) -> rusqlite::Result<Value> {
     let mut value = serde_json::to_value(book).unwrap_or(Value::Null);
-    let sources = db::book_sources(conn, book.id)?;
+    let sources = book_source_items(conn, book.id)?;
     value["bookId"] = json!(book.id);
-    value["sources"] = serde_json::to_value(&sources).unwrap_or_default();
-    value["recommendedSource"] = sources
-        .iter()
-        .find(|source| source.is_preferred && source.binding_state == "confirmed")
-        .or_else(|| {
-            sources
-                .iter()
-                .find(|source| source.binding_state == "confirmed")
-        })
-        .map(|source| json!(source.source_key))
-        .unwrap_or(Value::Null);
+    value["sources"] = Value::Array(sources.clone());
+    // Source choice belongs to each App installation. Catalog only returns
+    // the source mappings and their availability for this canonical book.
+    value["recommendedSource"] = Value::Null;
     value["matchState"] = conn
         .query_row(
             "SELECT COALESCE(match_state,'confirmed') FROM books
@@ -280,6 +273,15 @@ async fn stats(State(st): State<AppState>) -> ApiResult {
     Ok(Json(serde_json::to_value(s).unwrap_or(Value::Null)))
 }
 
+/// Return the source registry owned by catalog.  The Android client must use
+/// this metadata for source labels and availability rather than maintaining a
+/// second list of source sites in the APK.
+async fn source_registry(State(st): State<AppState>) -> ApiResult {
+    let conn = st.db.lock().await;
+    let items = db::sources(&conn).map_err(db_err)?;
+    Ok(Json(json!({"items": items})))
+}
+
 async fn search(State(st): State<AppState>, Query(p): Query<SearchParams>) -> ApiResult {
     let q = p.q.unwrap_or_default().trim().to_string();
     if q.is_empty() {
@@ -288,8 +290,21 @@ async fn search(State(st): State<AppState>, Query(p): Query<SearchParams>) -> Ap
     let limit = p.limit.unwrap_or(20).clamp(1, 200);
     let conn = st.db.lock().await;
     let rows = db::search(&conn, &q, limit, p.cursor).map_err(db_err)?;
-    let next = rows.last().map(|r| r.id);
-    let items = rows
+    let mut canonical_ids = HashSet::new();
+    let mut canonical_books = Vec::new();
+    for row in rows {
+        let canonical_id = db::canonical_book_id(&conn, row.id)
+            .map_err(db_err)?
+            .unwrap_or(row.id);
+        if !canonical_ids.insert(canonical_id) {
+            continue;
+        }
+        if let Some(book) = db::get_book(&conn, canonical_id).map_err(db_err)? {
+            canonical_books.push(book);
+        }
+    }
+    let next = canonical_books.last().map(|r| r.id);
+    let items = canonical_books
         .iter()
         .map(|book| book_value(&conn, book))
         .collect::<rusqlite::Result<Vec<_>>>()
@@ -469,17 +484,171 @@ async fn book_sources(
                 )
             })?
     };
-    let items = db::book_sources(&conn, logical_id).map_err(CatalogError::db)?;
-    let recommended = items
-        .iter()
-        .find(|item| item.is_preferred && item.binding_state == "confirmed")
-        .or_else(|| items.iter().find(|item| item.binding_state == "confirmed"))
-        .map(|item| item.source_key.clone());
+    let logical_id = db::canonical_book_id(&conn, logical_id)
+        .map_err(CatalogError::db)?
+        .unwrap_or(logical_id);
+    let items = book_source_items(&conn, logical_id).map_err(CatalogError::db)?;
     Ok(Json(json!({
         "bookId": logical_id,
         "requestedBookId": id,
-        "recommendedSource": recommended,
+        "recommendedSource": null,
         "items": items
+    })))
+}
+
+/// Probe an unbound source using the external ID already known for another
+/// binding of the same canonical book.  The two Sudugu sites share book IDs
+/// frequently, but the catalog must still validate the fetched title and
+/// author before creating a binding.
+async fn check_book_source(
+    State(st): State<AppState>,
+    Path(id): Path<i64>,
+    Json(selection): Json<SourceSelect>,
+) -> Result<Json<Value>, CatalogError> {
+    let source_key = selection
+        .source
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            CatalogError::new(
+                StatusCode::BAD_REQUEST,
+                "sources",
+                "source_required",
+                "必须指定来源",
+            )
+        })?;
+    let adapter = crate::sources::built_in_adapters()
+        .into_iter()
+        .find(|adapter| adapter.source_key() == source_key)
+        .ok_or_else(|| {
+            CatalogError::new(
+                StatusCode::NOT_FOUND,
+                "sources",
+                "source_unknown",
+                "来源适配器不存在",
+            )
+        })?;
+
+    let (book, candidate_ids, base_url) = {
+        let conn = st.db.lock().await;
+        let book = db::get_book(&conn, id)
+            .map_err(CatalogError::db)?
+            .or_else(|| {
+                legacy_binding(&conn, id)
+                    .ok()
+                    .flatten()
+                    .and_then(|b| db::get_book(&conn, b.book_id).ok().flatten())
+            })
+            .ok_or_else(|| {
+                CatalogError::new(
+                    StatusCode::NOT_FOUND,
+                    "sources",
+                    "book_not_found",
+                    "没有这本书",
+                )
+            })?;
+        let book_id = db::canonical_book_id(&conn, book.id)
+            .map_err(CatalogError::db)?
+            .unwrap_or(book.id);
+        let book = db::get_book(&conn, book_id)
+            .map_err(CatalogError::db)?
+            .ok_or_else(|| {
+                CatalogError::new(
+                    StatusCode::NOT_FOUND,
+                    "sources",
+                    "book_not_found",
+                    "没有这本书",
+                )
+            })?;
+        let candidate_ids = db::book_sources(&conn, book.id)
+            .map_err(CatalogError::db)?
+            .into_iter()
+            .filter(|binding| binding.source_key != source_key)
+            .map(|binding| binding.external_book_id)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        let base_url = db::get_source(&conn, &source_key)
+            .map_err(CatalogError::db)?
+            .map(|source| source.base_url)
+            .unwrap_or_else(|| adapter.base_url().to_string());
+        (book, candidate_ids, base_url)
+    };
+
+    let mut matched = None;
+    for external_id in candidate_ids {
+        let path = match adapter.detail_path(&external_id) {
+            Ok(path) => path,
+            Err(_) => continue,
+        };
+        let response = match st
+            .relay_client
+            .get(format!("{}{}", base_url.trim_end_matches('/'), path))
+            .header("User-Agent", "shanye-catalog/0.2")
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => continue,
+        };
+        let status = response.status().as_u16();
+        let final_url = response.url().to_string();
+        let final_path = response.url().path().to_owned();
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(_) => continue,
+        };
+        // The shared API client follows redirects.  A missing source page can
+        // therefore arrive as a successful homepage response; never treat
+        // that homepage as a valid match for the requested external ID.
+        let expected_path = path.trim_end_matches('/');
+        if final_path.trim_end_matches('/') != expected_path {
+            continue;
+        }
+        if adapter
+            .validate_response(status, &final_url, &body)
+            .is_err()
+        {
+            continue;
+        }
+        let detail = match adapter.parse_detail(&body, &external_id) {
+            Ok(detail)
+                if db::normalize_catalog_text(&detail.title)
+                    == db::normalize_catalog_text(&book.title)
+                    && db::normalize_catalog_text(&detail.author)
+                        == db::normalize_catalog_text(&book.author) =>
+            {
+                detail
+            }
+            _ => continue,
+        };
+        matched = Some(detail);
+        break;
+    }
+
+    let Some(detail) = matched else {
+        let conn = st.db.lock().await;
+        return Ok(Json(json!({
+            "bookId": book.id,
+            "sourceKey": source_key,
+            "state": "not_found",
+            "message": "来源暂未发现可绑定的同名书籍，请稍后重试",
+            "items": book_source_items(&conn, book.id).map_err(CatalogError::db)?
+        })));
+    };
+
+    let conn = st.db.lock().await;
+    db::upsert_source_detail(&conn, &source_key, &detail).map_err(CatalogError::db)?;
+    let _ = db::resolve_confirmed_source(
+        &conn,
+        book.id,
+        &source_key,
+        &detail.external_book_id,
+        "ui-check",
+    );
+    Ok(Json(json!({
+        "bookId": book.id,
+        "sourceKey": source_key,
+        "state": "confirmed",
+        "items": book_source_items(&conn, book.id).map_err(CatalogError::db)?
     })))
 }
 
@@ -503,54 +672,6 @@ async fn source_metrics(
         serde_json::to_value(db::source_metrics(&conn, &source_key).map_err(CatalogError::db)?)
             .unwrap_or(Value::Null),
     ))
-}
-
-async fn preferred_source(
-    State(st): State<AppState>,
-    Path(id): Path<i64>,
-    Json(action): Json<SourceSelect>,
-) -> Result<Json<Value>, CatalogError> {
-    let source_key = action
-        .source
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            CatalogError::new(
-                StatusCode::BAD_REQUEST,
-                "sources",
-                "source_required",
-                "必须指定来源",
-            )
-        })?;
-    let conn = st.db.lock().await;
-    let logical_id = if db::get_book(&conn, id).map_err(CatalogError::db)?.is_some() {
-        id
-    } else {
-        legacy_binding(&conn, id)
-            .map_err(CatalogError::db)?
-            .map(|binding| binding.book_id)
-            .ok_or_else(|| {
-                CatalogError::new(
-                    StatusCode::NOT_FOUND,
-                    "sources",
-                    "book_not_found",
-                    "没有这本书",
-                )
-            })?
-    };
-    if !db::set_preferred_source(&conn, logical_id, &source_key).map_err(CatalogError::db)? {
-        return Err(CatalogError::new(
-            StatusCode::NOT_FOUND,
-            "sources",
-            "source_not_bound",
-            "该来源未绑定到这本书",
-        ));
-    }
-    Ok(Json(json!({
-        "bookId": logical_id,
-        "requestedBookId": id,
-        "sourceKey": source_key,
-        "items": db::book_sources(&conn,logical_id).map_err(CatalogError::db)?
-    })))
 }
 
 async fn confirm_source(
@@ -756,6 +877,80 @@ fn legacy_binding(
         return Ok(None);
     }
     Ok(Some(binding))
+}
+
+/// Join the catalog-owned source registry with this book's source bindings.
+/// A missing binding is returned as `unavailable`, which lets clients render a
+/// complete, server-defined source list and distinguish it from a source that
+/// is currently available for the book.
+fn book_source_items(conn: &rusqlite::Connection, book_id: i64) -> rusqlite::Result<Vec<Value>> {
+    let bindings = db::book_sources(conn, book_id)?;
+    let registry = db::sources(conn)?;
+    let mut by_key = bindings
+        .into_iter()
+        .map(|binding| (binding.source_key.clone(), binding))
+        .collect::<HashMap<_, _>>();
+    let mut items = Vec::with_capacity(registry.len() + by_key.len());
+    for source in registry {
+        if let Some(binding) = by_key.remove(&source.source_key) {
+            let available = binding.binding_state == "confirmed" && source.enabled;
+            let mut item = serde_json::to_value(binding).unwrap_or(Value::Null);
+            item["displayName"] = json!(source.display_name);
+            item["enabled"] = json!(source.enabled);
+            item["priority"] = json!(source.priority);
+            item["available"] = json!(available);
+            item["sourceLastSuccessAt"] = json!(source.last_success_at);
+            item["sourceLastFailureAt"] = json!(source.last_failure_at);
+            item["sourceLastFailureCode"] = json!(source.last_failure_code);
+            items.push(item);
+        } else {
+            items.push(json!({
+                "bookSourceId": null,
+                "bookId": book_id,
+                "sourceKey": source.source_key,
+                "displayName": source.display_name,
+                "externalBookId": "",
+                "canonicalUrl": "",
+                "sourceTitle": "",
+                "sourceAuthor": "",
+                "bindingState": "unavailable",
+                "isPreferred": false,
+                "sourceRevision": "",
+                "latestExternalChapterId": null,
+                "lastUpdateAt": null,
+                "lastCheckedAt": null,
+                "enabled": source.enabled,
+                "priority": source.priority,
+                "available": false,
+                "sourceLastSuccessAt": source.last_success_at,
+                "sourceLastFailureAt": source.last_failure_at,
+                "sourceLastFailureCode": source.last_failure_code
+            }));
+        }
+    }
+    // Keep historical bindings visible if an operator removed their registry
+    // row. They remain unavailable until the source is registered again.
+    for (_, binding) in by_key {
+        let mut item = serde_json::to_value(binding).unwrap_or(Value::Null);
+        item["displayName"] = item["sourceKey"].clone();
+        item["enabled"] = json!(false);
+        item["priority"] = json!(i64::MAX);
+        item["available"] = json!(false);
+        items.push(item);
+    }
+    items.sort_by_key(|item| {
+        (
+            item["isPreferred"].as_bool() != Some(true),
+            item["priority"].as_i64().unwrap_or(i64::MAX),
+            item["sourceKey"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
+    // Keep the legacy database column for migrations, but never expose a
+    // server-selected preferred source. Each App stores its own selection.
+    for item in &mut items {
+        item["isPreferred"] = json!(false);
+    }
+    Ok(items)
 }
 
 async fn manifest(
@@ -1343,6 +1538,15 @@ async fn chapter_body(
             "没有这本书",
         ));
     };
+    // Compatibility for old clients that did not send the source query
+    // parameter. Resolve the chapter ID against the confirmed source map
+    // before falling back to the legacy catalog chapter table.
+    if let Some(source_key) = db::source_key_for_chapter(&conn, id, source_id)
+        .map_err(CatalogError::db)?
+    {
+        drop(conn);
+        return source_chapter_body(&st, id, source_id, &source_key, &params, headers).await;
+    }
     let known = db::has_chapter(&conn, id, source_id).map_err(CatalogError::db)?;
     let revision = db::manifest_revision(&conn, id).map_err(CatalogError::db)?;
     drop(conn);
@@ -1470,7 +1674,7 @@ async fn source_chapter_body(
     params: &ChapterParams,
     headers: HeaderMap,
 ) -> Result<Response, CatalogError> {
-    let (book, binding, external_chapter_id, title, ordinal, revision) = {
+    let (book, binding, external_chapter_id, title, ordinal, canonical_chapter_id, revision) = {
         let conn = st.db.lock().await;
         let book = db::get_book(&conn, id)
             .map_err(CatalogError::db)?
@@ -1503,7 +1707,19 @@ async fn source_chapter_body(
         }
         let revision =
             db::source_manifest_revision(&conn, id, source_key).map_err(CatalogError::db)?;
-        (book, binding, external, title, ordinal, revision)
+        let canonical_chapter_id =
+            db::source_chapter_canonical_id(&conn, id, source_key, chapter_id)
+                .map_err(CatalogError::db)?
+                .unwrap_or(chapter_id);
+        (
+            book,
+            binding,
+            external,
+            title,
+            ordinal,
+            canonical_chapter_id,
+            revision,
+        )
     };
     if params.revision.as_deref().is_some_and(|r| r != revision) {
         return Err(CatalogError::new(
@@ -1533,7 +1749,8 @@ async fn source_chapter_body(
     }
     let mut out = Json(json!({
         "bookId": id,
-        "chapterId": format!("online:catalog:{id}:chapter:{chapter_id}"),
+        "chapterId": format!("online:catalog:{id}:chapter:{canonical_chapter_id}"),
+        "sourceId": external_chapter_id.parse::<i64>().unwrap_or_default(),
         "sourceKey": source_key,
         "externalBookId": binding.external_book_id,
         "externalChapterId": external_chapter_id,
@@ -2859,18 +3076,19 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/catalog/stats", get(stats))
+        .route("/v1/catalog/sources", get(source_registry))
         .route("/v1/catalog/search", get(search))
         .route("/v1/catalog/books", get(list))
         .route("/v1/catalog/legacy/books/{external_id}", get(legacy_book))
         .route("/v1/catalog/books/{id}", get(book))
         .route("/v1/catalog/books/{id}/sources", get(book_sources))
         .route(
-            "/v1/catalog/sources/{source_key}/metrics",
-            get(source_metrics),
+            "/v1/catalog/books/{id}/sources/check",
+            post(check_book_source),
         )
         .route(
-            "/v1/catalog/books/{id}/sources/preferred",
-            post(preferred_source),
+            "/v1/catalog/sources/{source_key}/metrics",
+            get(source_metrics),
         )
         .route(
             "/v1/catalog/books/{id}/sources/confirm",
@@ -3029,6 +3247,38 @@ mod tests {
             sources.json::<Value>().await.unwrap()["items"][0]["sourceKey"],
             "suduguu"
         );
+
+        let registry = api
+            .relay_client
+            .get(format!("{}/v1/catalog/sources", api.relay_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(registry.status(), StatusCode::OK);
+        let registry_json = registry.json::<Value>().await.unwrap();
+        assert!(registry_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["sourceKey"] == "sudugu520"));
+
+        let source_items = api
+            .relay_client
+            .get(format!("{}/v1/catalog/books/1/sources", api.relay_url))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let missing = source_items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["sourceKey"] == "sudugu520")
+            .expect("book source list includes registered but unbound source");
+        assert_eq!(missing["bindingState"], "unavailable");
+        assert_eq!(missing["available"], false);
 
         let manifest = api
             .relay_client

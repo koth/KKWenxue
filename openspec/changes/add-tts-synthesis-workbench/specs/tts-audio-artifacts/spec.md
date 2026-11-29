@@ -39,7 +39,7 @@
 - **THEN** 未发布文件不成为可播放成品或有效缓存，恢复流程可识别并对账
 
 ### Requirement: Consistent exported playback loudness
-系统 SHALL 对新任务默认启用可关闭的成品响度均衡，在 CPU 端拼接与倍速之后执行两遍处理，目标单声道 -18 LUFS、PCM 真峰值 -2 dBTP，并验证 AAC 成品真峰值不超过 -1 dBTP。manifest MUST 记录处理版本及实测响度；处理不得改动原始 FLAC、参考音频、音色生成配置或 cue 时间轴。极短内容无法测量整体响度时使用有界峰值增益，不增加静音以凑时长。
+系统 SHALL 对新任务默认保留原始音量动态，并允许显式开启成品响度均衡；开启后在 CPU 端拼接与倍速之后执行两遍处理，目标单声道 -18 LUFS、PCM 真峰值 -2 dBTP，并验证 AAC 成品真峰值不超过 -1 dBTP。manifest MUST 记录处理版本及实测响度；处理不得改动原始 FLAC、参考音频、音色生成配置或 cue 时间轴。极短内容无法测量整体响度时使用有界峰值增益，不增加静音以凑时长。
 
 #### Scenario: A cloned narrator produces quiet audio
 - **WHEN** 用户启用统一成品音量并以相同音色和文本重新导出已有片段

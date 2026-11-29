@@ -39,6 +39,41 @@ class LocalTtsModelPack(context: Context) {
     val states = state.asStateFlow()
 
     fun current(): LocalTtsManifest? = (state.value as? LocalTtsPackState.Ready)?.manifest
+
+    /** Add newly bundled voice codes to an existing model pack without re-downloading the model. */
+    fun refreshEmbeddedVoices(): LocalTtsManifest? {
+        val manifest = current() ?: return null
+        return ensureEmbeddedVoices(manifest)
+    }
+
+    /** Force one named built-in voice into an existing model pack. */
+    fun ensureEmbeddedVoice(voiceId: String): LocalTtsManifest? {
+        var manifest = current() ?: return null
+        manifest = ensureEmbeddedVoices(manifest)
+        if (manifest.voices.any { voice ->
+                (voice.id == voiceId || voice.speaker == voiceId || voice.name == voiceId) &&
+                    manifest.files.any { file -> file.path == voice.codes && file.bytes > 0L }
+            }) {
+            return manifest
+        }
+        val asset = when (voiceId) {
+            "clone-linchuan-zonos3-v1" -> "LinChuan.codes.npy"
+            "clone-nianqingshuoshuren-zonos3-v1" -> "年轻说书人.codes.npy"
+            "clone-nianqingshuoshuren2-zonos3-v1" -> "年轻说书人2.codes.npy"
+            "clone-shuoshuxiansheng-zonos3-v1" -> "说书先生.codes.npy"
+            else -> return manifest
+        }
+        val assetPath = "voices/$asset"
+        val bytes = context.assets.open(assetPath).use { it.readBytes() }
+        val target = File(rootFor(manifest), assetPath).apply { parentFile?.mkdirs() }
+        copyAsset(assetPath, target, overwrite = true)
+        val voice = inferredVoice(asset).copy(codes = assetPath, sha256 = sha256(target))
+        val voices = manifest.voices.filterNot { it.codes.substringAfterLast('/') == asset }.toMutableList()
+        voices += voice
+        val files = manifest.files.filterNot { it.path == assetPath }.toMutableList()
+        files += LocalTtsFile("voice:${voice.id}", assetPath, bytes.size.toLong(), voice.sha256)
+        return publish(manifest.copy(files = files, voices = voices))
+    }
     fun rootFor(manifest: LocalTtsManifest = current() ?: error("本地模型尚未准备")): File =
         File(root, manifest.revision).apply { mkdirs() }
     fun file(manifest: LocalTtsManifest, relative: String): File {
@@ -202,7 +237,11 @@ class LocalTtsModelPack(context: Context) {
      * directory through list(), although the file itself is readable.
      */
     private fun embeddedVoiceAssets(): List<String> {
-        val candidates = (context.assets.list("voices").orEmpty().toList() + DEFAULT_VOICE_ASSET).distinct()
+        // AssetManager.list() can omit files contributed by a generated asset
+        // directory on some Android/Gradle combinations. Keep every bundled
+        // voice explicit and use list() only as an extension point for older
+        // or locally supplied voices.
+        val candidates = (context.assets.list("voices").orEmpty().toList() + BUILTIN_VOICE_ASSETS).distinct()
         return candidates.filter { asset ->
             asset.endsWith(".codes.npy") && runCatching {
                 context.assets.open("voices/$asset").use { }
@@ -294,19 +333,21 @@ class LocalTtsModelPack(context: Context) {
         val stem = asset.removeSuffix(".codes.npy")
         val lower = stem.lowercase()
         val speaker = when {
-            lower == "haoran" -> "zonos:haoran"
             lower.contains("linchuan") -> "clone:linchuan-zonos3-v1"
             lower == "shuqing" -> "clone:shuqing-zonos3-v1"
             lower == "story" -> "clone:story-zonos3-v1"
+            lower == "年轻说书人" -> "clone:nianqingshuoshuren-zonos3-v1"
+            lower == "年轻说书人2" -> "clone:nianqingshuoshuren2-zonos3-v1"
+            lower == "说书先生" -> "clone:shuoshuxiansheng-zonos3-v1"
             lower.contains("shuoshuren1") -> "clone:upload-53677481cc5fa643ef6413ff"
             lower.contains("shuoshuren2") -> "clone:upload-8b3a4bdcb1e3db46b0f78b89"
             else -> "clone:$stem"
         }
         val name = when {
-            lower == "haoran" -> "Haoran"
             lower.contains("linchuan") -> "林川"
-            lower == "shuqing" -> "Shuqing"
-            lower == "story" -> "Story"
+            lower == "年轻说书人" -> "年轻说书人"
+            lower == "年轻说书人2" -> "年轻说书人2"
+            lower == "说书先生" -> "说书先生"
             lower.contains("shuoshuren1") -> "说书人一"
             lower.contains("shuoshuren2") -> "说书人二"
             else -> stem
@@ -315,7 +356,6 @@ class LocalTtsModelPack(context: Context) {
     }
 
     private fun voiceId(speaker: String): String = when {
-        speaker == "zonos:haoran" -> "zonos3-haoran-v1"
         speaker.startsWith("clone:") -> "clone-${speaker.removePrefix("clone:")}"
         else -> speaker
     }
@@ -470,7 +510,12 @@ class LocalTtsModelPack(context: Context) {
     }
 
     companion object {
-        private const val DEFAULT_VOICE_ASSET = "LinChuan.codes.npy"
+        private val BUILTIN_VOICE_ASSETS = listOf(
+            "LinChuan.codes.npy",
+            "年轻说书人.codes.npy",
+            "年轻说书人2.codes.npy",
+            "说书先生.codes.npy",
+        )
         private const val REMOTE_BASE = "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main/gguf/"
     }
 }

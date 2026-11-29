@@ -347,9 +347,14 @@ fn init_multi_source_schema(conn: &Connection) -> rusqlite::Result<()> {
     }
 
     conn.execute(
-        "INSERT OR IGNORE INTO catalog_sources
+        "INSERT INTO catalog_sources
             (source_key,display_name,base_url,adapter_version,priority,created_at,updated_at)
-         VALUES ('suduguu','速读谷','https://www.suduguu.com','1',10,?1,?1)",
+         VALUES ('suduguu','速读谷','https://www.suduguu.com','1',10,?1,?1)
+         ON CONFLICT(source_key) DO UPDATE SET
+            display_name=excluded.display_name,
+            base_url=excluded.base_url,
+            priority=excluded.priority,
+            updated_at=excluded.updated_at",
         params![now()],
     )?;
     conn.execute(
@@ -358,9 +363,14 @@ fn init_multi_source_schema(conn: &Connection) -> rusqlite::Result<()> {
         params![now()],
     )?;
     conn.execute(
-        "INSERT OR IGNORE INTO catalog_sources
+        "INSERT INTO catalog_sources
             (source_key,display_name,base_url,adapter_version,priority,created_at,updated_at)
-         VALUES ('sudugu520','速读谷 520','https://www.sudugu520.com','1',20,?1,?1)",
+         VALUES ('sudugu520','速读谷 520','https://www.sudugu520.com','1',20,?1,?1)
+         ON CONFLICT(source_key) DO UPDATE SET
+            display_name=excluded.display_name,
+            base_url=excluded.base_url,
+            priority=excluded.priority,
+            updated_at=excluded.updated_at",
         params![now()],
     )?;
     conn.execute(
@@ -1182,7 +1192,7 @@ pub fn create_source_prefetch_job(
             "SELECT external_chapter_id FROM source_chapters
              WHERE book_source_id=?1
                AND (source_chapter_id=?2 OR chapter_id=?2)
-             ORDER BY CASE WHEN source_chapter_id=?2 THEN 0 ELSE 1 END
+             ORDER BY CASE WHEN chapter_id=?2 THEN 0 ELSE 1 END
              LIMIT 1",
             params![book_source_id, chapter_id],
             |row| row.get(0),
@@ -1875,6 +1885,40 @@ pub fn candidate_books(
     rows.collect()
 }
 
+/// Resolve duplicate source imports to the strongest catalog identity for a
+/// title/author pair.  Older crawls could create a pending book for the same
+/// work when two source IDs were seen before their bindings were reconciled.
+/// Prefer the identity with the most confirmed source bindings, then the one
+/// with the richest metadata and most recent detail refresh.
+pub fn canonical_book_id(conn: &Connection, book_id: i64) -> rusqlite::Result<Option<i64>> {
+    let Some((title, author)) = conn
+        .query_row(
+            "SELECT canonical_title,canonical_author FROM books
+             WHERE COALESCE(book_id,id)=?1 LIMIT 1",
+            params![book_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(b.book_id,b.id) AS logical_id,
+                SUM(CASE WHEN bs.binding_state='confirmed' THEN 1 ELSE 0 END) AS confirmed_count,
+                SUM(CASE WHEN bs.binding_state='confirmed' AND bs.is_preferred=1 THEN 1 ELSE 0 END) AS preferred_count,
+                MAX(CASE WHEN b.meta_level >= 2 THEN 1 ELSE 0 END) AS rich_metadata,
+                MAX(COALESCE(b.detail_at,0)) AS detail_at
+         FROM books b
+         LEFT JOIN book_sources bs ON bs.book_id=COALESCE(b.book_id,b.id)
+         WHERE b.canonical_title=?1 AND b.canonical_author=?2
+         GROUP BY COALESCE(b.book_id,b.id)
+         ORDER BY confirmed_count DESC,preferred_count DESC,rich_metadata DESC,
+                  detail_at DESC,logical_id ASC",
+    )?;
+    stmt.query_row(params![title, author], |r| r.get(0))
+        .optional()
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MatchCandidateRow {
@@ -2275,6 +2319,28 @@ pub fn has_chapter(conn: &Connection, book_id: i64, source_id: i64) -> rusqlite:
     )
 }
 
+/// Resolve a source for legacy chapter requests that omitted `source=`.
+/// Older app versions sent the catalog or source chapter ID to the generic
+/// endpoint. Prefer the confirmed source binding when that ID is unique.
+pub fn source_key_for_chapter(
+    conn: &Connection,
+    book_id: i64,
+    chapter_id: i64,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT bs.source_key
+         FROM book_sources bs
+         JOIN source_chapters sc ON sc.book_source_id=bs.book_source_id
+         WHERE bs.book_id=?1 AND bs.binding_state='confirmed'
+           AND (sc.source_chapter_id=?2 OR sc.chapter_id=?2 OR sc.external_chapter_id=CAST(?2 AS TEXT))
+         ORDER BY bs.is_preferred DESC, bs.book_source_id
+         LIMIT 1",
+        params![book_id, chapter_id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub fn set_chapter_hash(
     conn: &Connection,
     book_id: i64,
@@ -2418,7 +2484,12 @@ pub fn source_chapters(
 ) -> rusqlite::Result<Vec<serde_json::Value>> {
     let mut stmt = conn.prepare(
         "SELECT sc.source_chapter_id,sc.chapter_id,sc.external_chapter_id,sc.ordinal,
-                sc.source_title,sc.body_sha256
+                sc.source_title,sc.body_sha256,
+                CASE WHEN sc.chapter_id IS NOT NULL AND (
+                    SELECT COUNT(*) FROM source_chapters other
+                    WHERE other.book_source_id=sc.book_source_id
+                      AND other.chapter_id=sc.chapter_id
+                )=1 THEN 1 ELSE 0 END AS unique_canonical
          FROM source_chapters sc
          JOIN book_sources bs ON bs.book_source_id=sc.book_source_id
          WHERE bs.book_id=?1 AND bs.source_key=?2
@@ -2427,11 +2498,16 @@ pub fn source_chapters(
     )?;
     let rows = stmt.query_map(params![book_id, source_key, cursor, limit as i64], |r| {
         Ok(serde_json::json!({
-            // Source manifests must use a source-scoped, unique ID.  A
-            // canonical chapter ID is not sufficient because two source
-            // chapters may legitimately have the same title and therefore
-            // map to the same canonical chapter.
-            "chapterId": r.get::<_, i64>(0)?,
+            // Prefer the stable canonical identity only when it is unique in
+            // this source directory. Ambiguous mappings must remain
+            // source-scoped; otherwise clients reject a valid manifest for
+            // having duplicate chapter IDs.
+            "chapterId": if r.get::<_, i64>(6)? == 1 {
+                r.get::<_, i64>(1)?
+            } else {
+                r.get::<_, i64>(0)?
+            },
+            "sourceId": r.get::<_, i64>(0)?,
             "canonicalChapterId": r.get::<_, Option<i64>>(1)?,
             "externalChapterId": r.get::<_, String>(2)?,
             "index": r.get::<_, i64>(3)?,
@@ -2485,8 +2561,8 @@ pub fn source_chapter(
          FROM book_sources bs
          JOIN source_chapters sc ON sc.book_source_id=bs.book_source_id
          WHERE bs.book_id=?1 AND bs.source_key=?2
-           AND (sc.source_chapter_id=?3 OR sc.chapter_id=?3)
-         ORDER BY CASE WHEN sc.source_chapter_id=?3 THEN 0 ELSE 1 END
+           AND (sc.source_chapter_id=?3 OR sc.chapter_id=?3 OR sc.external_chapter_id=CAST(?3 AS TEXT))
+           ORDER BY CASE WHEN sc.chapter_id=?3 THEN 0 WHEN sc.source_chapter_id=?3 THEN 1 ELSE 2 END
          LIMIT 1",
         params![book_id, source_key, chapter_id],
         |r| {
@@ -2512,6 +2588,33 @@ pub fn source_chapter(
                 r.get(16)?,
             ))
         },
+    )
+    .optional()
+}
+
+/// Return the stable cross-source chapter identity for a source chapter. A
+/// source may have a different external chapter number while still pointing
+/// at the same canonical chapter in the book.
+pub fn source_chapter_canonical_id(
+    conn: &Connection,
+    book_id: i64,
+    source_key: &str,
+    chapter_id: i64,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT CASE WHEN sc.chapter_id IS NOT NULL AND (
+                    SELECT COUNT(*) FROM source_chapters other
+                    WHERE other.book_source_id=sc.book_source_id
+                      AND other.chapter_id=sc.chapter_id
+                )=1 THEN sc.chapter_id ELSE NULL END
+         FROM source_chapters sc
+         JOIN book_sources bs ON bs.book_source_id=sc.book_source_id
+         WHERE bs.book_id=?1 AND bs.source_key=?2
+           AND (sc.source_chapter_id=?3 OR sc.chapter_id=?3 OR sc.external_chapter_id=CAST(?3 AS TEXT))
+         ORDER BY CASE WHEN sc.chapter_id=?3 THEN 0 WHEN sc.source_chapter_id=?3 THEN 1 ELSE 2 END
+         LIMIT 1",
+        params![book_id, source_key, chapter_id],
+        |r| r.get(0),
     )
     .optional()
 }

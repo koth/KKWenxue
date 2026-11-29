@@ -124,6 +124,24 @@ class ReaderStore(context: Context) {
         lastOpenedAt = System.currentTimeMillis()
         prefs.edit().putString("lastBook", book.id).putLong("lastOpenedAt", lastOpenedAt).apply()
     }
+
+    fun removeBook(bookId: String) {
+        positions.remove(bookId)
+        positionAnchors.remove(bookId)
+        positionTimes.remove(bookId)
+        bookmarks.removeAll { it.bookId == bookId }
+        comments.removeAll { it.bookId == bookId }
+        val edit = prefs.edit()
+            .remove("$bookId.chapter").remove("$bookId.offset")
+            .remove("$bookId.chapterId").remove("$bookId.revision")
+            .remove("$bookId.readAt").remove("$bookId.anchor").remove("$bookId.script")
+        if (lastReadBook == bookId) {
+            lastReadBook = ""
+            edit.remove("lastBook").remove("lastOpenedAt")
+        }
+        edit.putString("bookmarks", JSONArray().toString())
+            .putString("comments", JSONArray().toString()).apply()
+    }
     fun savePosition(book: Book, chapter: Int, offset: Int) {
         val position = ReadingPosition(chapter.coerceIn(book.chapters.indices), offset.coerceAtLeast(0))
         val now = System.currentTimeMillis()

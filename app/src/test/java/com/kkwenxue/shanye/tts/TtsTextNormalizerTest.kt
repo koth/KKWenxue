@@ -1,6 +1,7 @@
 package com.kkwenxue.shanye.tts
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TtsTextNormalizerTest {
@@ -25,8 +26,26 @@ class TtsTextNormalizerTest {
         val chunks = TtsTextNormalizer.splitNarration(text)
 
         assertEquals(text, chunks.joinToString("") { text.substring(it.start, it.end) })
-        assertEquals(listOf("他抬起头看向远处的山谷，", "然后慢慢地走了过去。"),
-            chunks.map { text.substring(it.start, it.end) })
+        assertEquals(listOf(text), chunks.map { text.substring(it.start, it.end) })
+    }
+
+    @Test
+    fun convertsArabicAndChineseChapterNumbersForSpeech() {
+        assertEquals("第一千一百六十八章 看不见的人",
+            TtsTextNormalizer.normalizeTitleForSpeech("第1168章《看不见的人》"))
+        assertEquals("第一千一百六十八章 看不见的人",
+            TtsTextNormalizer.normalizeTitleForSpeech("第一千一百六十八章《看不见的人》"))
+        assertEquals("第一万零一十章",
+            TtsTextNormalizer.normalizeTitleForSpeech("第10010章"))
+    }
+
+    @Test
+    fun longNarrationUsesFewerLargerChunks() {
+        val text = "甲".repeat(50) + "，" + "乙".repeat(50) + "，" + "丙".repeat(50) + "。"
+        val chunks = TtsTextNormalizer.splitNarration(text)
+        assertEquals(text, chunks.joinToString("") { text.substring(it.start, it.end) })
+        assertTrue(chunks.size <= 2)
+        assertTrue(chunks.all { it.end - it.start >= 48 })
     }
 
     @Test

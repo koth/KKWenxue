@@ -54,8 +54,9 @@ private val PlayerPanel = WorkbenchPanel
 private data class LocalVoiceOption(val id: String, val name: String)
 private val LocalVoiceOptions = listOf(
     LocalVoiceOption("clone-linchuan-zonos3-v1", "林川"),
-    LocalVoiceOption("clone-shuqing-zonos3-v1", "Shuqing"),
-    LocalVoiceOption("clone-story-zonos3-v1", "Story")
+    LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v1", "年轻说书人"),
+    LocalVoiceOption("clone-nianqingshuoshuren2-zonos3-v1", "年轻说书人2"),
+    LocalVoiceOption("clone-shuoshuxiansheng-zonos3-v1", "说书先生")
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -109,6 +110,15 @@ internal fun AudioPlayerScreen(
         ?: if (chapterEntry) initial else active ?: library.lastPlayed(visible)
             ?: visible.firstOrNull()?.let { library.preferred(visible, it.chapterId) }
     val displayBook = book ?: displayItem?.let { item -> Library.books.firstOrNull { it.id == item.bookId } }
+    val localLive by LocalTtsLivePlayback.state.collectAsState()
+    val localLiveForBook = localLive.takeIf {
+        displayBook?.id == it.bookId && it.phase in setOf(
+            LocalTtsLivePhase.PREPARING,
+            LocalTtsLivePhase.PREBUFFERING,
+            LocalTtsLivePhase.SYNTHESIZING,
+            LocalTtsLivePhase.PLAYING,
+        )
+    }
     val isActive = displayItem != null && displayItem.id == active?.id
     val isPlaying = isActive && AudioPlayback.playing
     val preparing = isActive && AudioPlayback.preparing
@@ -132,8 +142,14 @@ internal fun AudioPlayerScreen(
     var importing by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var showSynthesis by remember { mutableStateOf(false) }
-    var workbenchMode by remember(book?.id, requestedChapter?.id) {
-        mutableStateOf(if (displayItem != null) AudioWorkbenchMode.PLAYBACK else AudioWorkbenchMode.LOCAL_REALTIME)
+    var workbenchMode by remember(book?.id, requestedChapter?.id, localLiveForBook != null) {
+        mutableStateOf(
+            when {
+                localLiveForBook != null -> AudioWorkbenchMode.LOCAL_REALTIME
+                displayItem != null -> AudioWorkbenchMode.PLAYBACK
+                else -> AudioWorkbenchMode.LOCAL_REALTIME
+            }
+        )
     }
     val localVoicePreferences = remember {
         context.getSharedPreferences("shanye_local_tts", android.content.Context.MODE_PRIVATE)
@@ -143,12 +159,15 @@ internal fun AudioPlayerScreen(
             localVoicePreferences.getString(
                 "selected_voice_id",
                 LocalTtsRuntime.DEFAULT_VOICE_ID
-            )?.takeIf { id -> LocalVoiceOptions.any { it.id == id } }
+            )?.let { id ->
+                if (id == "clone-shuoshuren-zonos3-v1" || id == "clone-shuoshuxiansheng-zonos3-v1") {
+                    LocalTtsRuntime.DEFAULT_VOICE_ID
+                } else id
+            }?.takeIf { id -> LocalVoiceOptions.any { it.id == id } }
                 ?: LocalTtsRuntime.DEFAULT_VOICE_ID
         )
     }
     var localSynthesizing by remember { mutableStateOf(false) }
-    val localLive by LocalTtsLivePlayback.state.collectAsState()
     val liveBelongsToBook = displayBook != null && localLive.bookId == displayBook.id
     val localLiveRunning = liveBelongsToBook && localLive.phase in setOf(
         LocalTtsLivePhase.PREPARING,
@@ -224,6 +243,7 @@ internal fun AudioPlayerScreen(
         val targetBook = localBook ?: return
         val index = localChapterIndex.takeIf { it in targetBook.chapters.indices } ?: return
         if (localSynthesisActive) return
+        AudioPlayback.error = null
         localSynthesizing = true
         // The reader passes the current UTF-16 text offset. This is the
         // local real-time path: restart from the current sentence, then keep
@@ -245,6 +265,7 @@ internal fun AudioPlayerScreen(
         val targetBook = localBook ?: return
         if (index !in targetBook.chapters.indices) return
         if (localSynthesisActive) LocalTtsSynthesisService.stop(context)
+        AudioPlayback.error = null
         localSynthesizing = true
         LocalTtsSynthesisService.start(
             context, targetBook.id, index,
@@ -291,10 +312,15 @@ internal fun AudioPlayerScreen(
             ?: localStartOffset
         onLocalRead?.invoke(targetIndex, targetOffset.coerceAtLeast(0))
     }
+    fun openServerSynthesis() {
+        if (localSynthesisActive) stopSynthesis()
+        workbenchMode = AudioWorkbenchMode.SERVER
+        showSynthesis = true
+    }
     if (showSynthesis) {
         SynthesisScreen(
             displayBook ?: book,
-            displayItem?.chapterIndex ?: initialChapterIndex,
+            displayItem?.chapterIndex ?: localChapterIndex.takeIf { localBook != null } ?: initialChapterIndex,
             library,
             onImported,
             onClose = {
@@ -317,6 +343,11 @@ internal fun AudioPlayerScreen(
         }
     }
     LaunchedEffect(message) { if (message.isNotEmpty()) { delay(5000); message = "" } }
+    LaunchedEffect(AudioPlayback.error) {
+        val error = AudioPlayback.error ?: return@LaunchedEffect
+        delay(5000)
+        if (AudioPlayback.error == error) AudioPlayback.error = null
+    }
     OverlaySystemBars(SystemBarsMode.PLAYER)
     BackHandler { if (chooser != null) chooser = null else closePlayer() }
 
@@ -348,6 +379,9 @@ internal fun AudioPlayerScreen(
                 },
                 onClose = ::closePlayer
             ) {
+                TextButton(enabled = !importing, onClick = ::openServerSynthesis) {
+                    Text("派发合成", fontSize = 11.sp, color = PlayerAccent)
+                }
                 TextButton(enabled = !importing, onClick = ::importAudio) {
                     Text(if (importing) "导入中…" else "导入", fontSize = 11.sp, color = PlayerMuted)
                 }
@@ -450,7 +484,7 @@ internal fun AudioPlayerScreen(
                     fourthActionEnabled = !importing,
                     previousEnabled = localPrevious != null,
                     nextEnabled = localNext != null,
-                    voiceLabel = "本地音色 · ${LocalVoiceOptions.firstOrNull { it.id == localVoiceId }?.name ?: "林川"}",
+                    voiceLabel = "本地音色 · ${LocalVoiceOptions.firstOrNull { it.id == localVoiceId }?.name ?: "说书先生"}",
                     voiceEnabled = !localSynthesisActive,
                     onTimer = { chooser = PlayerChooser.TIMER },
                     onSpeed = { chooser = PlayerChooser.SPEED },

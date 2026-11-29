@@ -224,7 +224,7 @@ class ReaderSystemBarsTest {
             else if (click("林川 · 克隆音色")) true
             else { scrollForm();false }
         }
-        await("Haoran and Linchuan are both offered") { hasText("Haoran · 中文男声") && hasText("林川 · 克隆音色") }
+        await("Young narrator and Linchuan are both offered") { hasText("年轻说书人 · 服务器预置") && hasText("林川 · 克隆音色") }
         assertTrue("Old voices must be absent",!hasText("默认 · cwns.mp3") && !hasText("xsbbn.mp3"))
         instrumentation.uiAutomation.takeScreenshot()?.let { bitmap ->
             java.io.File(context.filesDir,"voice-menu-0.9.9.png").outputStream().use {

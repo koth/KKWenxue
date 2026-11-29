@@ -24,8 +24,11 @@ import com.kkwenxue.shanye.data.RelayConnection
 
 private fun localTtsSha256(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
     .joinToString("") { "%02x".format(it) }
+
+private fun localTtsStableSeed(key: LocalTtsSegmentKey): Int =
+    key.id().take(8).toLong(16).toInt()
 private const val LOCAL_TTS_PAUSE_RULE_REVISION = "phrase-pauses-v1-${TtsTextNormalizer.REVISION}"
-private const val LOCAL_TTS_SYNTHESIS_POLICY_REVISION = "title-alignment-direct-v1-loudness-v1-phrase-pauses-v1"
+private const val LOCAL_TTS_SYNTHESIS_POLICY_REVISION = "title-cn-number-v1-loudness-v1-longer-chunks-v2"
 
 private fun localTtsWavHeader(pcmBytes: Int, sampleRate: Int): ByteArray =
     ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
@@ -128,6 +131,17 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
         state.value = LocalTtsRuntimeState.Idle
     }
 
+    private fun resolveVoice(manifest: LocalTtsManifest, voiceId: String): Pair<LocalTtsManifest, LocalTtsVoice>? {
+        fun find(value: LocalTtsManifest): LocalTtsVoice? = value.voices.firstOrNull {
+            it.id == voiceId || it.speaker == voiceId || it.name == voiceId
+        }
+        // An APK update can leave an older current.json in place. Repair the
+        // embedded registry on the exact path that is about to synthesize,
+        // rather than trusting the stale manifest loaded at process startup.
+        val repaired = modelPack.ensureEmbeddedVoice(voiceId) ?: manifest
+        return find(repaired)?.let { repaired to it }
+    }
+
     @Synchronized
     fun synthesizeSegment(
         key: LocalTtsSegmentKey,
@@ -136,9 +150,9 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
         maxFrames: Int = 800,
         titleSynthesis: Boolean = false
     ): LocalTtsSegment {
-        val manifest = modelPack.current() ?: error("本地模型尚未准备")
-        val voice = manifest.voices.firstOrNull { it.id == key.voiceId || it.speaker == key.voiceId }
-            ?: error("本地模型没有声线：${key.voiceId}")
+        val prepared = modelPack.current() ?: error("本地模型尚未准备")
+        val (manifest, voice) = resolveVoice(prepared, key.voiceId)
+            ?: error("本地模型没有可用声线：${key.voiceId}")
         val output = File(root, "${key.id()}.wav")
         if (isValidWav(output)) {
             return LocalTtsSegment(key.id(), output, SAMPLE_RATE, wavSamples(output), sourceStart, sourceEnd, key.text)
@@ -162,7 +176,7 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
                         key.text,
                         codes.absolutePath,
                         maxFrames,
-                        UUID.randomUUID().hashCode(),
+                        localTtsStableSeed(key),
                         titleSynthesis
                     )
                         ?: error("native 返回空音频")
@@ -197,9 +211,8 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
     ): LocalTtsChapterResult {
         val chapter = book.chapters.getOrNull(chapterIndex) ?: error("章节不在书库中")
         require(chapter.body.isNotBlank()) { "请先加载章节正文" }
-        val manifest = modelPack.current() ?: error("本地模型尚未准备")
-        val voice = manifest.voices.firstOrNull { it.id == voiceId || it.speaker == voiceId }
-            ?: manifest.voices.firstOrNull { it.name == voiceId }
+        val prepared = modelPack.current() ?: error("本地模型尚未准备")
+        val (manifest, voice) = resolveVoice(prepared, voiceId)
             ?: error("本地模型没有可用声线：$voiceId")
         val sourceRevision = chapter.audioSourceRevision
         val pieces = mutableListOf<Piece>()
@@ -538,7 +551,11 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
             .filter { it.isLetterOrDigit() || Character.isLetter(it) }
 
     private fun ttsTextFor(piece: Piece): String {
-        val normalized = TtsTextNormalizer.normalize(piece.text)
+        val normalized = if (piece.index < 0) {
+            TtsTextNormalizer.normalizeTitleForSpeech(piece.text)
+        } else {
+            TtsTextNormalizer.normalize(piece.text)
+        }
         return ChineseScriptConverter.convert(normalized, ChineseScript.SIMPLIFIED)
     }
 
@@ -672,16 +689,16 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
 
     companion object {
         const val SAMPLE_RATE = 44100
-        const val DEFAULT_VOICE_ID = "clone-linchuan-zonos3-v1"
+        const val DEFAULT_VOICE_ID = "clone-nianqingshuoshuren2-zonos3-v1"
         const val PAUSE_RULE_REVISION = "phrase-pauses-v1-tts-text-normalization-v4"
         private const val MIN_FREE_BYTES = 128L * 1024 * 1024
-        private const val TARGET_PIECE_CHARS = 64
-        private const val MIN_SOFT_PIECE_CHARS = 36
-        private const val MAX_PIECE_CHARS = 88
+        private const val TARGET_PIECE_CHARS = 120
+        private const val MIN_SOFT_PIECE_CHARS = 80
+        private const val MAX_PIECE_CHARS = 160
         private const val SHORT_TEXT_CHAR_LIMIT = 24
-        private const val TARGET_TITLE_PIECE_CHARS = 48
-        private const val MIN_TITLE_PIECE_CHARS = 24
-        private const val MAX_TITLE_PIECE_CHARS = 72
+        private const val TARGET_TITLE_PIECE_CHARS = 72
+        private const val MIN_TITLE_PIECE_CHARS = 36
+        private const val MAX_TITLE_PIECE_CHARS = 120
         private const val TITLE_INTERNAL_PAUSE_MS = 500
         private const val TITLE_PAUSE_MS = 700
         private const val NARRATION_MICRO_PAUSE_MS = 55

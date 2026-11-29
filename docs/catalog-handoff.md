@@ -180,6 +180,8 @@ Base URL：`http://120.48.49.190`（明文，App 原型用）或 `https://120.48
 | GET | `/v1/catalog/search` | `q`, `limit`(1–200), `cursor` | 书名/作者 LIKE |
 | GET | `/v1/catalog/books` | `category`, `status`, `sort=updated\|words`, `limit`, `cursor` | 列表 |
 | GET | `/v1/catalog/books/{id}` | — | 单本 |
+| GET | `/v1/catalog/sources` | — | catalog 管理的来源站注册表 |
+| GET | `/v1/catalog/books/{id}/sources` | — | 该书在来源站的绑定和可用状态 |
 
 示例：
 

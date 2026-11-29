@@ -29,6 +29,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextOverflow
 
 internal enum class AudioWorkbenchMode {
     PLAYBACK,
@@ -119,6 +120,40 @@ private fun AudioWorkbenchMode.label(): String = when (this) {
     AudioWorkbenchMode.PLAYBACK -> "已有音频"
     AudioWorkbenchMode.LOCAL_REALTIME -> "本地实时"
     AudioWorkbenchMode.SERVER -> "服务器合成"
+}
+
+/** One compact reader bar shared by imported playback and local realtime TTS. */
+@Composable
+internal fun ReaderAudioMiniBar(
+    colors: ReaderColors,
+    title: String,
+    detail: String,
+    currentText: String?,
+    isPlaying: Boolean,
+    onToggle: () -> Unit,
+    onOpen: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(colors.panel)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconAction(if (isPlaying) "pause" else "play", if (isPlaying) "暂停听书" else "继续听书", Accent, onToggle)
+        Column(Modifier.weight(1f).clickable(onClick = onOpen).padding(horizontal = 5.dp)) {
+            Text(title, fontSize = 10.sp, color = Accent, maxLines = 1)
+            Text(detail, Modifier.padding(top = 2.dp), fontSize = 11.sp, color = colors.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            currentText?.trim()?.takeIf { it.isNotBlank() }?.let {
+                Text(it, Modifier.padding(top = 2.dp), fontFamily = Serif, fontSize = 13.sp, color = colors.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        IconAction("close", "退出听书", colors.muted, onClose)
+    }
 }
 
 @Composable

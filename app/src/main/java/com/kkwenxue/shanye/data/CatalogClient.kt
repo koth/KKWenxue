@@ -43,12 +43,23 @@ data class CatalogSource(
     val state: String,
     val preferred: Boolean,
     val lastUpdateAt: String? = null,
+    val displayName: String = sourceKey,
+    val available: Boolean = state == "confirmed",
+    val enabled: Boolean = true,
+)
+
+data class CatalogRegisteredSource(
+    val sourceKey: String,
+    val displayName: String,
+    val baseUrl: String,
+    val enabled: Boolean,
+    val priority: Int,
 )
 
 data class CatalogSources(
     val bookId: Long,
-    val recommendedSource: String?,
     val items: List<CatalogSource>,
+    val message: String? = null,
 )
 
 data class CatalogChapterRef(
@@ -170,6 +181,21 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
 
     fun book(id: Long): CatalogBook = parseBook(request("/v1/catalog/books/$id"))
 
+    /** Source sites are configured by catalog; the app only renders this data. */
+    fun sourceRegistry(): List<CatalogRegisteredSource> {
+        val items = request("/v1/catalog/sources").optJSONArray("items") ?: JSONArray()
+        return List(items.length()) { index ->
+            val item = items.getJSONObject(index)
+            CatalogRegisteredSource(
+                sourceKey = item.optString("sourceKey"),
+                displayName = item.optString("displayName", item.optString("sourceKey")),
+                baseUrl = item.optString("baseUrl"),
+                enabled = item.optBoolean("enabled", true),
+                priority = item.optInt("priority", Int.MAX_VALUE)
+            )
+        }
+    }
+
     /**
      * Returns the canonical catalog ID together with its bound sources.
      *
@@ -203,37 +229,51 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
                     item.optString("sourceAuthor"),
                     item.optString("bindingState", "candidate"),
                     item.optBoolean("isPreferred"),
-                    item.optString("lastUpdateAt").takeIf { it.isNotBlank() }
+                    item.optString("lastUpdateAt").takeIf { it.isNotBlank() },
+                    item.optString("displayName").takeIf { it.isNotBlank() }
+                        ?: item.optString("sourceKey"),
+                    item.optBoolean("available", item.optString("bindingState") == "confirmed"),
+                    item.optBoolean("enabled", true)
                 ))
             }
         }
         return CatalogSources(
             bookId = value.optLong("bookId", value.optLong("id", id)),
-            recommendedSource = value.optString("recommendedSource")
-                .takeIf { it.isNotBlank() },
             items = sources
         )
     }
 
-    fun chooseSource(id: Long, sourceKey: String): List<CatalogSource> {
+    /** Ask catalog to probe an unbound source and attach a verified match. */
+    fun checkSource(id: Long, sourceKey: String): CatalogSources {
         val value = request(
-            "/v1/catalog/books/$id/sources/preferred",
+            "/v1/catalog/books/$id/sources/check",
             "POST",
             JSONObject().put("source", sourceKey)
         )
         val items = value.optJSONArray("items") ?: JSONArray()
-        return List(items.length()) { index ->
-            val item = items.getJSONObject(index)
-            CatalogSource(
-                item.optString("sourceKey"),
-                item.optString("externalBookId"),
-                item.optString("sourceTitle"),
-                item.optString("sourceAuthor"),
-                item.optString("bindingState", "candidate"),
-                item.optBoolean("isPreferred"),
-                item.optString("lastUpdateAt").takeIf { it.isNotBlank() }
-            )
+        val sources = buildList {
+            for (i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
+                add(CatalogSource(
+                    item.optString("sourceKey"),
+                    item.optString("externalBookId"),
+                    item.optString("sourceTitle"),
+                    item.optString("sourceAuthor"),
+                    item.optString("bindingState", "candidate"),
+                    item.optBoolean("isPreferred"),
+                    item.optString("lastUpdateAt").takeIf { it.isNotBlank() },
+                    item.optString("displayName").takeIf { it.isNotBlank() }
+                        ?: item.optString("sourceKey"),
+                    item.optBoolean("available", item.optString("bindingState") == "confirmed"),
+                    item.optBoolean("enabled", true)
+                ))
+            }
         }
+        return CatalogSources(
+            bookId = value.optLong("bookId", id),
+            items = sources,
+            message = value.optString("message").takeIf { it.isNotBlank() }
+        )
     }
 
     fun manifest(id: Long, cursor: Int? = null, limit: Int = 500, revision: String? = null, sourceKey: String? = null): CatalogManifest {
@@ -253,7 +293,7 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
                 val chapterId = item.optLong("chapterId", item.optLong("source_id"))
                 val externalId = item.optString("externalChapterId").takeIf { it.isNotBlank() }
                     ?: item.optString("source_id").takeIf { it.isNotBlank() }
-                val sourceId = item.optLong("source_id", chapterId)
+                val sourceId = item.optLong("sourceId", item.optLong("source_id", chapterId))
                 add(CatalogChapterRef(sourceId, item.optInt("index", item.optInt("chapter_index")),
                     item.getString("title"),
                     item.optString("bodySha256", item.optString("body_sha256"))
@@ -490,8 +530,9 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
             words = item.optLong("words"), chapterNo = item.optLong("chapter_no"),
             lastUpdate = item.optString("last_update_at"), latestChapter = item.optString("latest_chapter"),
             latestChapterId = item.optLong("latest_chapter_id"),
-            sourceKey = item.optString("recommendedSource").takeIf { it.isNotBlank() }
-                ?: item.optString("sourceKey").takeIf { it.isNotBlank() },
+            // The selected source belongs to the local book record. Search
+            // results never import a catalog-side source choice.
+            sourceKey = null,
             matchState = item.optString("matchState").takeIf { it.isNotBlank() },
             sources = item.optJSONArray("sources")?.let { values ->
                 List(values.length()) { index ->
@@ -503,7 +544,11 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
                         source.optString("sourceAuthor"),
                         source.optString("bindingState", "candidate"),
                         source.optBoolean("isPreferred"),
-                        source.optString("lastUpdateAt").takeIf { it.isNotBlank() }
+                        source.optString("lastUpdateAt").takeIf { it.isNotBlank() },
+                        source.optString("displayName").takeIf { it.isNotBlank() }
+                            ?: source.optString("sourceKey"),
+                        source.optBoolean("available", source.optString("bindingState") == "confirmed"),
+                        source.optBoolean("enabled", true)
                     )
                 }
             }.orEmpty()

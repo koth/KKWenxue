@@ -8,7 +8,14 @@ import time
 from pathlib import Path
 
 from .config import Settings
-from .voices import DEFAULT_CLONE_ID, DEFAULT_PRESET_ID, DEFAULT_VOICE_NAME, NARRATOR_INSTRUCTION, HAORAN_PRESET_ID
+from .voices import (
+    BUILTIN_CLONE_PRESETS,
+    DEFAULT_CLONE_ID,
+    DEFAULT_PRESET_ID,
+    DEFAULT_VOICE_NAME,
+    NARRATOR_INSTRUCTION,
+    HAORAN_PRESET_ID,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
@@ -113,9 +120,38 @@ def initialize(settings: Settings):
         db.executescript(SCHEMA)
         if db.execute("SELECT max(version) FROM schema_version").fetchone()[0] != 1:
             raise RuntimeError("Unsupported service schema")
-        db.execute('INSERT OR IGNORE INTO presets VALUES (?,?,?,?,?,?,?)',
-            (HAORAN_PRESET_ID,'Haoran','zonos:haoran',NARRATOR_INSTRUCTION,
-             encoded(dict(speed=1.0,pause_ms=180,format='m4a')),time.time(),1))
+        for preset_id, name, clone_id in BUILTIN_CLONE_PRESETS:
+            db.execute(
+                'INSERT OR IGNORE INTO presets VALUES (?,?,?,?,?,?,?)',
+                (
+                    preset_id,
+                    name,
+                    'clone:' + clone_id,
+                    NARRATOR_INSTRUCTION,
+                    encoded(dict(speed=1.0, pause_ms=180, format='m4a', normalize_loudness=False)),
+                    time.time(),
+                    1,
+                ),
+            )
+            # Keep the catalog label synchronized when a built-in voice is
+            # renamed; the stable preset ID preserves existing snapshots.
+            db.execute(
+                "UPDATE presets SET name=?,speaker=?,confirmed=1 WHERE id=?",
+                (name, "clone:" + clone_id, preset_id),
+            )
+        # These voices were removed from the built-in catalog. Existing jobs
+        # retain their frozen snapshots, while new clients stop seeing stale
+        # preset rows.
+        db.executemany(
+            "DELETE FROM presets WHERE id=?",
+            [
+                ("clone-shuqing-zonos3-v1",),
+                ("clone-story-zonos3-v1",),
+                ("clone-chenyaowen-zonos3-v1",),
+                ("clone-shuoshuren-zonos3-v1",),
+                (HAORAN_PRESET_ID,),
+            ],
+        )
         # Keep the approved reference's stable ID shared by Android and web.
         reference = db.execute(
             "SELECT 1 FROM voice_clone_refs WHERE id=? AND ready=1",
@@ -142,6 +178,18 @@ def initialize(settings: Settings):
                 (NARRATOR_INSTRUCTION, DEFAULT_PRESET_ID),
             )
             db.execute("UPDATE presets SET confirmed=1 WHERE id=?", (DEFAULT_PRESET_ID,))
+        # Existing preset rows were created while loudness normalization was
+        # the default.  Flip only that stored default so new jobs preserve
+        # natural dynamics; per-job `export.normalize_loudness=true` remains
+        # available for callers that explicitly request it.
+        for row in db.execute("SELECT id, export_json FROM presets").fetchall():
+            export = json.loads(row["export_json"])
+            if export.get("normalize_loudness") is True:
+                export["normalize_loudness"] = False
+                db.execute(
+                    "UPDATE presets SET export_json=? WHERE id=?",
+                    (encoded(export), row["id"]),
+                )
     if not settings.token_file.exists():
         try:
             with open(

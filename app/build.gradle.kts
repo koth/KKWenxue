@@ -10,8 +10,9 @@ val localTtsVoiceDir = providers.gradleProperty("shanyeZonosVoiceDir").orNull
 val localTtsAssets = layout.buildDirectory.dir("generated/localTtsAssets")
 val localTtsVoiceAssets = listOf(
     Triple("林川", "林川.mp3", "林川.txt") to "LinChuan.codes.npy",
-    Triple("Shuqing", "Shuqing.mp3", "Shuqing.txt") to "Shuqing.codes.npy",
-    Triple("Story", "Story.mp3", "Story.txt") to "Story.codes.npy"
+    Triple("年轻说书人", "年轻说书人.mp3", "年轻说书人.txt") to "年轻说书人.codes.npy",
+    Triple("年轻说书人2", "年轻说书人2.mp3", "年轻说书人2.txt") to "年轻说书人2.codes.npy",
+    Triple("说书先生", "说书先生.mp3", "说书先生.txt") to "说书先生.codes.npy"
 )
 
 android {
@@ -22,8 +23,8 @@ android {
         applicationId = "com.kkwenxue.shanye"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "0.9.17"
+        versionCode = 53
+        versionName = "0.9.33"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -64,7 +65,7 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
                 "缺少${reference.first}预编码声线：${encoded.absolutePath}"
             }
         }
-        logger.lifecycle("已绑定本地声线：林川、Shuqing、Story")
+        logger.lifecycle("已绑定本地声线：林川、年轻说书人、年轻说书人2、说书先生")
     }
 }
 
@@ -77,7 +78,9 @@ val syncEmbeddedLocalTtsAssets = tasks.register<Sync>("syncEmbeddedLocalTtsAsset
         // Keep the checked-in manifest as the single asset entry point. The
         // release voice directory may also contain a server manifest, which
         // would collide with app/src/main/assets/voices/voices.json.
-        include(localTtsVoiceAssets.map { it.second })
+        include(localTtsVoiceAssets.flatMap { (reference, codes) ->
+            listOf(reference.second, reference.third, codes)
+        })
         into("voices")
     }
     into(localTtsAssets)

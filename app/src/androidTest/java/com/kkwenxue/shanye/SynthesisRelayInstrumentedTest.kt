@@ -370,7 +370,7 @@ class SynthesisRelayInstrumentedTest {
     }
     @Test fun backgroundErrorsBackOffButBadCredentialsNeedAttentionAndOtherClientTasksAreNotAutoImported() {
         clean();val data=bundle();var status=503
-        val response=task(SynthesisPayload.create(book,listOf(0),"zonos3-haoran-v1","Haoran","retry"),data)
+        val response=task(SynthesisPayload.create(book,listOf(0),"clone-nianqingshuoshuren-zonos3-v1","年轻说书人","retry"),data)
         HttpFixture { Reply(status,if(status==200) response.toString().toByteArray() else ByteArray(0)) }.use { server ->
             val repo=SynthesisRepository(context);repo.settings.save(server.config())
             repo.remember(server.config().endpoint,RelayTask.parse(response))
@@ -390,7 +390,7 @@ class SynthesisRelayInstrumentedTest {
     }
     @Test fun relayUploadFailureRetriesAutomaticallyWithoutResubmittingSynthesis() {
         clean();val data=bundle();var transfers=0;var submissions=0
-        val response=task(SynthesisPayload.create(book,listOf(0),"zonos3-haoran-v1","Haoran","transfer"),data)
+        val response=task(SynthesisPayload.create(book,listOf(0),"clone-nianqingshuoshuren-zonos3-v1","年轻说书人","transfer"),data)
         response.getJSONObject("result").put("relay_state","none")
         HttpFixture { request -> when {
             request.path=="/v1/tasks" -> {submissions++;Reply(body=response.toString().toByteArray())}
@@ -403,7 +403,7 @@ class SynthesisRelayInstrumentedTest {
             else -> Reply(body=response.toString().toByteArray())
         } }.use {server ->
             val repo=SynthesisRepository(context);repo.settings.save(server.config())
-            val key=repo.prepare(server.config(),book,listOf(0),"zonos3-haoran-v1","Haoran")
+        val key=repo.prepare(server.config(),book,listOf(0),"clone-nianqingshuoshuren-zonos3-v1","年轻说书人")
             assertEquals(10L,SynthesisDeliveryRunner(context).step(key,books={listOf(book)}))
             assertEquals("retry",repo.delivery(key)!!.state)
             assertNull(SynthesisDeliveryRunner(context).step(key,books={listOf(book)}))

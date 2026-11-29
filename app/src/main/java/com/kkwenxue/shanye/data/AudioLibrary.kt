@@ -91,6 +91,21 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
         return result
     }
 
+    /** Remove every imported/local audio artifact belonging to a book. */
+    fun deleteBook(bookId: String) {
+        val ids = mutableListOf<String>()
+        writableDatabase.rawQuery("SELECT id FROM artifacts WHERE book_id=?", arrayOf(bookId)).use { rows ->
+            while (rows.moveToNext()) ids += rows.getString(0)
+        }
+        writableDatabase.delete("artifacts", "book_id=?", arrayOf(bookId))
+        ids.forEach { id -> File(root, id).deleteRecursively() }
+        val edit = prefs.edit().remove("$LISTENING_PREFIX$bookId")
+        if (lastListenedBook(prefs) == bookId) edit.remove(LAST_LISTENED_BOOK)
+        ids.forEach { id -> edit.remove("position:$id") }
+        edit.apply()
+        synchronized(importChanges) { importChanges.value += 1 }
+    }
+
     fun preferred(items: List<AudioChapter>, chapterId: String): AudioChapter? {
         val saved = prefs.getString("selected:$chapterId", null)
         return items.firstOrNull { it.chapterId == chapterId && it.id == saved }
@@ -345,8 +360,13 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
         val profile = manifest.getJSONObject("profile")
         val speaker = profile.getString("speaker")
         val voice = profile.optString("voice_name").takeIf { it.isNotBlank() } ?: when (speaker) {
-            "zonos:haoran" -> "Haoran"
             "clone:linchuan-zonos3-v1" -> "林川"
+            "clone-shuoshuren-zonos3-v1", "clone:shuoshuren-zonos3-v1" -> "说书人"
+            "clone-shuqing-zonos3-v1", "clone:shuqing-zonos3-v1" -> "Shuqing"
+            "clone-story-zonos3-v1", "clone:story-zonos3-v1" -> "Story"
+            "clone-nianqingshuoshuren-zonos3-v1", "clone:nianqingshuoshuren-zonos3-v1" -> "年轻说书人"
+            "clone-nianqingshuoshuren2-zonos3-v1", "clone:nianqingshuoshuren2-zonos3-v1" -> "年轻说书人2"
+            "clone-shuoshuxiansheng-zonos3-v1", "clone:shuoshuxiansheng-zonos3-v1" -> "说书先生"
             else -> if (speaker.startsWith("clone:")) "克隆音色" else speaker.replace('_', ' ')
         }
         return AudioChapter(

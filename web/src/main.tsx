@@ -115,7 +115,7 @@ function App() {
     [name, setName] = useState(""),
     [speed, setSpeed] = useState(1),
     [pause, setPause] = useState(180);
-  const [normalizeLoudness, setNormalizeLoudness] = useState(true);
+  const [normalizeLoudness, setNormalizeLoudness] = useState(false);
   const [referenceFile, setReferenceFile] = useState<File | null>(null),
     [referenceText, setReferenceText] = useState(""),
     [cloneReady, setCloneReady] = useState(false);
@@ -272,7 +272,7 @@ function App() {
       setName(p.name);
       setSpeed(p.export.speed);
       setPause(p.export.pause_ms);
-      setNormalizeLoudness(p.export.normalize_loudness ?? true);
+      setNormalizeLoudness(p.export.normalize_loudness ?? false);
     }
   }, [preset, presets]);
   useEffect(() => {
@@ -998,7 +998,7 @@ function App() {
             </small>
           </details>}
               <p className="helper">
-                Haoran 为预置中文男声，林川来自参考录音克隆。成品语速可在下方调整。
+                林川和年轻说书人来自预置参考录音克隆。成品语速可在下方调整。
               </p>
           {dirty && (
             <div className="save-preset">

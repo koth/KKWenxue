@@ -79,6 +79,11 @@ class MainActivity : ComponentActivity() {
             }
             val localTtsPack = remember { LocalTtsModelPack(applicationContext) }
             val localTtsPackState by localTtsPack.states.collectAsState()
+            var embeddedVoicesReady by remember { mutableStateOf(false) }
+            LaunchedEffect(localTtsPack) {
+                runCatching { withContext(Dispatchers.IO) { localTtsPack.refreshEmbeddedVoices() } }
+                embeddedVoicesReady = true
+            }
             var localTtsDownload by remember { mutableStateOf<Job?>(null) }
             fun startLocalTtsDownload() {
                 localTtsDownload?.cancel()
@@ -87,7 +92,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val downloading = localTtsPackState is LocalTtsPackState.Downloading || localTtsPackState is LocalTtsPackState.Verifying
-            val localTtsReady = localTtsPack.current() != null
+            val localTtsReady = embeddedVoicesReady && localTtsPack.current() != null
             if (!localTtsReady && !downloading) {
                 val failure = (localTtsPackState as? LocalTtsPackState.Failed)?.message
                 AlertDialog(
@@ -192,7 +197,17 @@ class MainActivity : ComponentActivity() {
                             startPosition=readerStart, onExit=::exitReader)
                     }
                 } else {
-                    HomeScreen(store, onOpen = { book -> store.open(book); readingId = book.id }, onBookmark = { mark ->
+                    HomeScreen(store, onOpen = { book -> store.open(book); readingId = book.id }, onRemove = { book ->
+                        scope.launch(Dispatchers.IO) {
+                            BookDatabase(applicationContext).use { it.deleteBook(book.id) }
+                            audioLibrary.deleteBook(book.id)
+                            withContext(Dispatchers.Main) {
+                                store.removeBook(book.id)
+                                Library.books.removeAll { it.id == book.id }
+                                refreshAudio()
+                            }
+                        }
+                    }, onBookmark = { mark ->
                         val book = Library.book(mark.bookId)
                         store.positionFor(book, mark)?.let {
                             store.savePosition(book, it.chapter, it.offset)

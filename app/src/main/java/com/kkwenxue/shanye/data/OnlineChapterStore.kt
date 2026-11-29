@@ -36,36 +36,67 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
     private val context = context.applicationContext
     private val root = File(this.context.filesDir, "online-chapters").apply { mkdirs() }
 
+    /** Refresh a stale source manifest and persist its new revision locally. */
+    suspend fun refreshManifest(book: Book, client: CatalogClient = CatalogClient()): Book {
+        val catalogBookId = requireNotNull(book.catalogBookId) { "书籍未关联在线书库" }
+        val sourceKey = effectiveSourceKey(book)
+        val manifest = runInterruptible(Dispatchers.IO) {
+            client.completeManifest(catalogBookId, sourceKey)
+        }
+        val chapters = manifest.chapters.sortedBy { it.index }.map { ref ->
+            Chapter(
+                "online:catalog:$catalogBookId:chapter:${ref.chapterId}",
+                ref.title,
+                "",
+                ref.bodySha256
+            )
+        }
+        val updated = book.copy(
+            chapters = chapters,
+            subtitle = "${chapters.size} 章 · 在线目录",
+            activeRevision = manifest.revision,
+            remoteLatestVersion = manifest.revision,
+            remoteSource = sourceKey ?: book.remoteSource
+        )
+        runInterruptible(Dispatchers.IO) {
+            BookDatabase(context).use { it.save(updated) }
+        }
+        return updated
+    }
+
     suspend fun load(book: Book, chapterIndex: Int, client: CatalogClient = CatalogClient(), interactive: Boolean = true): Book {
-        val chapter = book.chapters.getOrNull(chapterIndex) ?: error("章节不在目录中")
-        if (book.catalogBookId == null || chapter.body.isNotBlank()) return book
-        val key = syncSha256("${book.id}:${book.catalogSourceKey.orEmpty()}:${chapter.id}")
+        val sourceKey = effectiveSourceKey(book)
+        val requestBook = if (book.catalogSourceKey == sourceKey) book
+            else book.copy(remoteSource = sourceKey ?: book.remoteSource)
+        val chapter = requestBook.chapters.getOrNull(chapterIndex) ?: error("章节不在目录中")
+        if (requestBook.catalogBookId == null || chapter.body.isNotBlank()) return requestBook
+        val key = syncSha256("${requestBook.id}:${sourceKey.orEmpty()}:${chapter.id}")
         val body = locks.getOrPut(key) { Mutex() }.withLock {
-            val local = runInterruptible(Dispatchers.IO) { readCached(book, chapter, key) }
+            val local = runInterruptible(Dispatchers.IO) { readCached(requestBook, chapter, key) }
             local ?: ChapterRequests.run(interactive) {
                 runInterruptible(Dispatchers.IO) {
                     val chapterId = chapter.id.substringAfter(":chapter:", "").substringBefore(":")
                         .toLongOrNull() ?: chapter.id.substringAfter(":source:", "").toLongOrNull()
                         ?: error("章节身份无效")
                     val content = client.chapter(
-                        requireNotNull(book.catalogBookId),
+                        requireNotNull(requestBook.catalogBookId),
                         chapterId,
-                        revision = book.activeRevision,
-                        sourceKey = book.catalogSourceKey
+                        revision = requestBook.activeRevision,
+                        sourceKey = sourceKey
                     ) ?: error("章节正文未返回")
                     require(
-                        content.bookId == book.catalogBookId &&
+                        content.bookId == requestBook.catalogBookId &&
                             chapterIdsEquivalent(
                                 chapter.id,
                                 content.chapterId,
-                                book.catalogBookId,
+                            requestBook.catalogBookId,
                                 chapterId
                             ) &&
                             (content.sourceKey.isNullOrBlank() ||
-                                book.catalogSourceKey.isNullOrBlank() ||
-                                content.sourceKey == book.catalogSourceKey)
+                            sourceKey.isNullOrBlank() ||
+                            content.sourceKey == sourceKey)
                     ) { "章节身份不匹配" }
-                    require(content.revision == book.activeRevision) { "章节目录版本已变化，请返回书架刷新" }
+                    require(content.revision == requestBook.activeRevision) { "章节目录版本已变化，请返回书架刷新" }
                     require(content.bytes in 1..(2L * 1024 * 1024) && content.body.toByteArray(Charsets.UTF_8).size.toLong() == content.bytes) { "章节大小校验失败" }
                     require(syncSha256(content.body) == content.sha256 && (chapter.bodySha256 == null || chapter.bodySha256 == content.sha256)) { "章节正文校验失败" }
                     val file = File(root, "$key.txt")
@@ -75,17 +106,17 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
                         check(temp.renameTo(file)) { "无法保存章节缓存" }
                         BookDatabase(context).use { db ->
                             // A concurrent manifest update may have invalidated this request.
-                            val current = db.load(book.id).firstOrNull()
-                            require(current == null || current.activeRevision == book.activeRevision) { "章节目录已更新，请重新打开" }
+                            val current = db.load(requestBook.id).firstOrNull()
+                            require(current == null || current.activeRevision == requestBook.activeRevision) { "章节目录已更新，请重新打开" }
                             db.saveChapterCache(
-                                book.id,
+                                requestBook.id,
                                 chapter.id,
-                                book.activeRevision.orEmpty(),
+                                requestBook.activeRevision.orEmpty(),
                                 file.name,
                                 content.bytes,
                                 content.sha256,
                                 content.etag,
-                                book.catalogSourceKey.orEmpty()
+                                sourceKey.orEmpty()
                             )
                         }
                         trimCache(setOf(file.name))
@@ -94,9 +125,16 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
                 }
             }
         }
-        return book.copy(chapters = book.chapters.mapIndexed { index, item ->
+        return requestBook.copy(chapters = requestBook.chapters.mapIndexed { index, item ->
             if (index == chapterIndex) item.copy(body = body) else item
         })
+    }
+
+    private fun effectiveSourceKey(book: Book): String? {
+        book.catalogSourceKey?.let { return it }
+        return BookDatabase(context).use { db ->
+            db.onlineSource(book.id)?.takeUnless { it.isBlank() || it == "catalog" }
+        } ?: "suduguu"
     }
 
     /**

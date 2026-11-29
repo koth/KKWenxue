@@ -13,7 +13,7 @@ from server.config import Settings,ENGINE
 from server.db import connect
 from server.presets import snapshot
 from server.tests.fixtures import install_test_voice
-from server.voices import DEFAULT_PRESET_ID,HAORAN_PRESET_ID
+from server.voices import DEFAULT_PRESET_ID
 from server.zonos_runtime import (
     ZonosEngine,content_report,generation_seed,VERIFICATION,LEGACY_VERIFICATION,
     SPEECH_PLAN,LEGACY_SPEECH_PLAN,PREVIOUS_SPEECH_PLAN,FIXED_PAUSE_SPEECH_PLAN,
@@ -221,14 +221,14 @@ class ZonosTests(unittest.TestCase):
         self.assertEqual('rejected-content',execution['parts'][0]['state'])
         self.assertIn('连续漏读较长内容',execution['verification_checks'][0]['rejection_reasons'])
 
-    def test_haoran_and_clone_are_distinct_immutable_snapshots(self):
+    def test_builtin_clones_are_distinct_immutable_snapshots(self):
         with closing(connect(self.settings)) as db:
-            haoran=snapshot(db,self.settings,HAORAN_PRESET_ID,None)['generation']
-        self.assertNotEqual(haoran['reference_codes_path'],self.config['reference_codes_path'])
-        self.assertEqual('zonos:haoran',haoran['speaker'])
+            linchuan=snapshot(db,self.settings,'clone-linchuan-zonos3-v1',None)['generation']
+        self.assertNotEqual(linchuan['reference_codes_path'],self.config['reference_codes_path'])
+        self.assertEqual('clone:linchuan-zonos3-v1',linchuan['speaker'])
         with patch.object(self.engine.verifier,'verify',return_value=dict(accepted=True,differences=[])):
-            self.assertEqual((19200,),self.engine.generate([self.row()],haoran)[0].shape)
-        self.assertEqual('Haoran',self.requests()[0]['speaker_embedding_id'])
+            self.assertEqual((19200,),self.engine.generate([self.row()],linchuan)[0].shape)
+        self.assertEqual('LinChuan',self.requests()[0]['speaker_embedding_id'])
         (self.settings.audio/self.config['reference_codes_path']).write_bytes(b'changed')
         with self.assertRaisesRegex(RuntimeError,'缓存已变更'):
             self.engine.generate([self.row()],self.config)

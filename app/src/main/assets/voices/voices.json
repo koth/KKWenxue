@@ -7,16 +7,22 @@
       "reference_text": "林川推开那扇老旧的木门时，山谷里还笼着一层薄雾。远处的河水缓缓流过，偶尔传来几声鸟鸣。他站在门前，没有立刻往前走。"
     },
     {
-      "speaker": "clone:shuqing-zonos3-v1",
-      "name": "Shuqing",
-      "codes_path": "voices/Shuqing.codes.npy",
-      "reference_text": "您好，很高兴能为您提供配音服务，选择您感兴趣的音色，让我们一起开启声音创作的奇幻之旅吧！"
+      "speaker": "clone:nianqingshuoshuren-zonos3-v1",
+      "name": "年轻说书人",
+      "codes_path": "voices/年轻说书人.codes.npy",
+      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己，此刻女鬼正在盯着自己。"
     },
     {
-      "speaker": "clone:story-zonos3-v1",
-      "name": "Story",
-      "codes_path": "voices/Story.codes.npy",
-      "reference_text": "三十年的秘密，今夜即将揭开。当真相浮出水面，所有人都会明白，这座城市的每一条街道，每一盏路灯下面，都埋着不能说的故事。"
+      "speaker": "clone:nianqingshuoshuren2-zonos3-v1",
+      "name": "年轻说书人2",
+      "codes_path": "voices/年轻说书人2.codes.npy",
+      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己，此刻女鬼正在盯着自己。"
+    },
+    {
+      "speaker": "clone:shuoshuxiansheng-zonos3-v1",
+      "name": "说书先生",
+      "codes_path": "voices/说书先生.codes.npy",
+      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己，此刻女鬼正在盯着自己。"
     }
   ]
 }

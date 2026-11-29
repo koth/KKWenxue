@@ -102,7 +102,7 @@ source_chapters
 
 对源站响应做硬校验。HTTP 3xx 到 Google 或无关域名、404、空 HTML、详情页书名/作者缺失、目录为空、章节 ID 与详情页不一致，都标记为来源错误。错误响应只更新 `book_sources.last_failure_*` 和审计表，不更新书名、章节和版本。
 
-来源优先级按以下顺序计算。用户显式选择、绑定确认状态、最近成功时间、目录新鲜度、连续失败次数。服务端返回推荐来源和备选来源，App 可以显式切换。来源切换只切换 `preferred_book_source_id`，不复制或重建内部书籍。
+Catalog 只保存规范书与各来源的绑定、外站 ID、确认状态和目录元数据。来源选择属于每个 App 的本地书籍记录，App 可以显式切换来源，切换只更新本地 `sourceKey` 并按对应绑定读取目录，不复制或重建内部书籍。
 
 ## 5. API 边界
 
@@ -119,7 +119,7 @@ GET  /v1/catalog/books/{book_id}/version?source={source_key}
 POST /v1/catalog/books/{book_id}/update-plan?source={source_key}
 ```
 
-搜索结果返回 `bookId`、规范书名、规范作者、来源摘要、推荐来源和待确认标记。来源摘要包含 `sourceKey`、外站 ID、来源标题、来源作者、状态、更新时间和目录可用性。App 保存 `bookId` 和可选的 `sourceKey`，不保存外站数字 ID 作为书籍主键。
+搜索结果返回 `bookId`、规范书名、规范作者、来源摘要和待确认标记。来源摘要包含 `sourceKey`、外站 ID、来源标题、来源作者、状态、更新时间和目录可用性。App 保存 `bookId` 和选中的 `sourceKey`，不保存外站数字 ID 作为书籍主键。
 
 `POST /resolve` 接受来源、外站 ID、书名和作者，返回已绑定书籍、候选列表或 `ambiguous`。当候选不唯一时返回可比较字段和匹配原因，不能返回一个猜测结果。
 

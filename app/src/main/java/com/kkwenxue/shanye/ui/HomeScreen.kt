@@ -44,6 +44,7 @@ fun IconAction(name: String, label: String, tint: Color = Ink, onClick: () -> Un
 
 @Composable
 fun HomeScreen(store: ReaderStore, onOpen: (Book) -> Unit, onBookmark: (Bookmark) -> Unit, onAudio: () -> Unit,
+    onRemove: (Book) -> Unit = {},
     onSync: () -> Unit = {}, onlineStatuses: Map<String, OnlineSyncStatus> = emptyMap(),
     syncSettings: OnlineSyncSettings = OnlineSyncSettings(true, false),
     onSyncSettings: (OnlineSyncSettings) -> Unit = {}, onCancelSync: (String) -> Unit = {},
@@ -60,7 +61,7 @@ fun HomeScreen(store: ReaderStore, onOpen: (Book) -> Unit, onBookmark: (Bookmark
         Box(Modifier.weight(1f)) {
             when(tab) {
                 0 -> Discover(store,onOpen,onAll={tab=1},onSearch={searching=true; tab=1})
-                1 -> Shelf(context,store,onOpen,searching,query,{searching=!searching},{query=it}, onSync, onlineStatuses,
+                1 -> Shelf(context,store,onOpen,onRemove,searching,query,{searching=!searching},{query=it}, onSync, onlineStatuses,
                     syncSettings, onSyncSettings, onCancelSync, onRetrySync, onPostponeSync, onRollback,
                     )
                 else -> Profile(store,onBookmark)
@@ -138,7 +139,7 @@ private fun Discover(store: ReaderStore, onOpen: (Book)->Unit, onAll: ()->Unit, 
 }
 
 @Composable
-private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(Book)->Unit,searching:Boolean,query:String,onSearch:()->Unit,onQuery:(String)->Unit,onSync:()->Unit,onlineStatuses: Map<String, OnlineSyncStatus>,
+private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(Book)->Unit,onRemove:(Book)->Unit,searching:Boolean,query:String,onSearch:()->Unit,onQuery:(String)->Unit,onSync:()->Unit,onlineStatuses: Map<String, OnlineSyncStatus>,
     syncSettings: OnlineSyncSettings, onSyncSettings: (OnlineSyncSettings) -> Unit, onCancelSync: (String) -> Unit,
     onRetrySync: (Book, OnlineUpdatePlan?) -> Unit, onPostponeSync: (Book, OnlineUpdatePlan) -> Unit,
     onRollback: (Book) -> Unit) {
@@ -154,6 +155,7 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
     var pendingRollback by remember { mutableStateOf<Book?>(null) }
     var legacyToLink by remember { mutableStateOf<Book?>(null) }
     var sourceBook by remember { mutableStateOf<Book?>(null) }
+    var removeBook by remember { mutableStateOf<Book?>(null) }
     val remoteScope = rememberCoroutineScope()
     LaunchedEffect(network, query) {
         if (!network || query.trim().length < 1) { remoteResults = emptyList(); remoteError = null; remoteLoading = false; return@LaunchedEffect }
@@ -239,6 +241,10 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
                 } else if (book.isLegacyOnlineImport) {
                     LegacyOnlineAction(Library.books.any { it.legacyBookId == book.id }) { legacyToLink = book }
                 }
+                TextButton(
+                    onClick = { removeBook = book },
+                    modifier = Modifier.padding(start = 94.dp)
+                ) { Text("移除本地书籍", color = Color(0xFFAA5544)) }
                 }
             }
         }
@@ -303,6 +309,19 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
                 Library.addImported(updated)
                 sourceBook = null
                 onOpen(updated)
+            }
+        )
+    }
+    removeBook?.let { book ->
+        AlertDialog(
+            onDismissRequest = { removeBook = null },
+            title = { Text("移除本地书籍") },
+            text = { Text("将删除《${book.title}》的本地书籍记录、章节缓存、听书音频和阅读进度，在线书库中的原书不受影响。") },
+            dismissButton = { TextButton(onClick = { removeBook = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = { removeBook = null; onRemove(book) }) {
+                    Text("移除", color = Color(0xFFAA5544))
+                }
             }
         )
     }
@@ -439,6 +458,7 @@ private fun SourceSwitchDialog(
     var selected by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var checkingSource by remember { mutableStateOf<String?>(null) }
     var resolvedCatalogBookId by remember(book.id) { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
     val currentSourceKey = book.catalogSourceKey
@@ -449,11 +469,9 @@ private fun SourceSwitchDialog(
             }
             resolvedCatalogBookId = result.bookId
             sources = result.items
-                .filter { it.state == "confirmed" && it.sourceKey.isNotBlank() }
+                .filter { it.sourceKey.isNotBlank() }
                 .distinctBy { it.sourceKey }
-            selected = result.recommendedSource
-                ?.takeIf { it != currentSourceKey && sources.any { source -> source.sourceKey == it } }
-                ?: sources.firstOrNull { it.sourceKey != currentSourceKey }?.sourceKey
+            selected = sources.firstOrNull { it.sourceKey != currentSourceKey && it.available }?.sourceKey
         } catch (e: Exception) {
             error = e.message ?: "无法读取来源列表"
         }
@@ -466,9 +484,9 @@ private fun SourceSwitchDialog(
                 Text("不会创建第二本书，阅读进度和书签仍保留。")
                 Text(
                     if (currentSourceKey == null) {
-                        "当前来源：未记录（优先使用推荐来源）"
+                        "当前来源：未记录（请选择来源）"
                     } else {
-                        "当前来源：${sourceDisplayName(currentSourceKey)}（$currentSourceKey）"
+                        "当前来源：${sources.firstOrNull { it.sourceKey == currentSourceKey }?.displayName ?: currentSourceKey}（$currentSourceKey）"
                     },
                     Modifier.padding(top = 8.dp),
                     color = Muted,
@@ -479,17 +497,56 @@ private fun SourceSwitchDialog(
                 }
                 sources.forEach { source ->
                     Row(
-                        Modifier.fillMaxWidth().clickable { selected = source.sourceKey }
+                        Modifier.fillMaxWidth().clickable(enabled = source.available) { selected = source.sourceKey }
                             .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        RadioButton(selected == source.sourceKey, { selected = source.sourceKey })
+                        RadioButton(
+                            selected == source.sourceKey,
+                            { selected = source.sourceKey },
+                            enabled = source.available
+                        )
                         Column {
+                            Text("${source.displayName}（${source.sourceKey}）")
                             Text(
-                                "${sourceDisplayName(source.sourceKey)}（${source.sourceKey}）" +
-                                    if (source.preferred) " · 推荐" else ""
+                                if (source.available) "${source.title} · ${source.author}" else "本书暂无此来源",
+                                fontSize = 11.sp,
+                                color = if (source.available) Muted else Color(0xFFAA5544)
                             )
-                            Text("${source.title} · ${source.author}", fontSize = 11.sp, color = Muted)
+                            if (!source.available) {
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        busy = true
+                                        checkingSource = source.sourceKey
+                                        error = null
+                                        scope.launch {
+                                            try {
+                                                val catalogBookId = resolvedCatalogBookId
+                                                    ?: requireNotNull(book.catalogBookId)
+                                                val checked = withContext(Dispatchers.IO) {
+                                                    catalog.checkSource(catalogBookId, source.sourceKey)
+                                                }
+                                                resolvedCatalogBookId = checked.bookId
+                                                sources = checked.items
+                                                    .filter { it.sourceKey.isNotBlank() }
+                                                    .distinctBy { it.sourceKey }
+                                                selected = checked.items
+                                                    .firstOrNull { it.sourceKey == source.sourceKey && it.available }
+                                                    ?.sourceKey
+                                                error = checked.message
+                                            } catch (e: Exception) {
+                                                error = e.message ?: "检测来源失败"
+                                            } finally {
+                                                checkingSource = null
+                                                busy = false
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text(if (checkingSource == source.sourceKey) "检测中…" else "检测并绑定")
+                                }
+                            }
                         }
                     }
                 }
@@ -506,9 +563,6 @@ private fun SourceSwitchDialog(
                 scope.launch {
                     try {
                         val catalogBookId = resolvedCatalogBookId ?: requireNotNull(book.catalogBookId)
-                        withContext(Dispatchers.IO) {
-                            catalog.chooseSource(catalogBookId, source)
-                        }
                         val item = CatalogBook(
                             id = catalogBookId,
                             title = book.title,
@@ -567,15 +621,14 @@ private fun CatalogBookDialog(item: CatalogBook, context: android.content.Contex
     var error by remember { mutableStateOf<String?>(null) }
     var phase by remember { mutableStateOf("") }
     var sourceMenu by remember { mutableStateOf(false) }
+    val sourceOptions = item.sources.filter { it.available && it.enabled }.ifEmpty {
+        item.sourceKey?.let { listOf(CatalogSource(it, "", item.title, item.author, "confirmed", true)) }.orEmpty()
+    }
     var selectedSource by remember {
         mutableStateOf(
-            item.sourceKey
-                ?: item.sources.firstOrNull { it.preferred }?.sourceKey
-                ?: item.sources.firstOrNull()?.sourceKey
+            item.sourceKey?.takeIf { key -> sourceOptions.any { it.sourceKey == key } }
+                ?: sourceOptions.firstOrNull()?.sourceKey
         )
-    }
-    val sourceOptions = item.sources.filter { it.state == "confirmed" }.ifEmpty {
-        item.sourceKey?.let { listOf(CatalogSource(it, "", item.title, item.author, "confirmed", true)) }.orEmpty()
     }
     AlertDialog(onDismissRequest=onDismiss, containerColor=Paper,
         title={Text(item.title, fontFamily=Serif, color=Ink)},
@@ -589,10 +642,7 @@ private fun CatalogBookDialog(item: CatalogBook, context: android.content.Contex
                         sourceOptions.forEach { source ->
                             DropdownMenuItem(
                                 text={
-                                    Text(
-                                        "${sourceDisplayName(source.sourceKey)}（${source.sourceKey}）" +
-                                            if (source.preferred) " · 推荐" else ""
-                                    )
+                                    Text("${source.displayName}（${source.sourceKey}）")
                                 },
                                 onClick={
                                     selectedSource = source.sourceKey
@@ -629,12 +679,6 @@ private fun CatalogBookDialog(item: CatalogBook, context: android.content.Contex
                 } finally { setImporting(false) }
             }
         }) { Text("导入正文") } })
-}
-
-private fun sourceDisplayName(sourceKey: String): String = when (sourceKey) {
-    "sudugu520" -> "速读谷 520"
-    "suduguu" -> "速读谷"
-    else -> sourceKey
 }
 
 private suspend fun downloadCatalogBook(context: android.content.Context, catalog: CatalogClient, item: CatalogBook,

@@ -272,8 +272,44 @@ class SynthesisRelay(connection: RelayConnection) {
 }
 
 object SynthesisPayload {
-    fun chapterNumber(chapter: Chapter, index: Int): Int = Regex("^第\\s*(\\d+)\\s*章").find(chapter.title)?.groupValues?.get(1)?.toIntOrNull() ?: (index + 1)
-    fun resolve(book: Book, expression: String): List<Int> {
+    private val chapterNumberPattern = Regex("^第\\s*(\\d+)\\s*章")
+
+    /** Number shown for the default range field, including unnumbered chapters. */
+    fun chapterNumber(chapter: Chapter, index: Int): Int =
+        chapterNumberPattern.find(chapter.title)?.groupValues?.get(1)?.toIntOrNull() ?: (index + 1)
+
+    /**
+     * Number used when resolving a typed chapter expression.  Once a book has
+     * real numbered headings, an unnumbered author note must not inherit its
+     * list index: an index fallback would make it collide with the next
+     * numbered chapter (for example an author's note before 第1273章).
+     * For wholly unnumbered local books, retain the historical index fallback.
+     */
+    private fun matchableChapterNumber(book: Book, chapter: Chapter, index: Int): Int? {
+        chapterNumberPattern.find(chapter.title)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        return if (book.chapters.any { chapterNumberPattern.containsMatchIn(it.title) }) null else index + 1
+    }
+
+    /**
+     * Resolve an expression for callers that need the historical strict
+     * behaviour.  A bare number that matches more than one chapter still
+     * requires an explicit choice from those callers.
+     */
+    fun resolve(book: Book, expression: String): List<Int> =
+        resolveInternal(book, expression, rejectAmbiguous = true)
+
+    /**
+     * Resolve every chapter matched by the expression.
+     *
+     * Chapter headings are not guaranteed to have unique numbers (for
+     * example, a book may contain two different "第1290章" headings).  The
+     * synthesis screen uses this variant so it can show all matches and let
+     * the user remove any unwanted chapter before submitting the task.
+     */
+    fun resolveCandidates(book: Book, expression: String): List<Int> =
+        resolveInternal(book, expression, rejectAmbiguous = false)
+
+    private fun resolveInternal(book: Book, expression: String, rejectAmbiguous: Boolean): List<Int> {
         require(expression.isNotBlank()) { "请输入章号，例如 984 或 984,986-988" }
         val selected = mutableSetOf<Int>()
         expression.trim().split(Regex("[,，\\s]+" )).forEach { term ->
@@ -282,10 +318,16 @@ object SynthesisPayload {
             val end = match.groupValues[2]
             val last = if (end.isEmpty()) first else end.toIntOrNull() ?: error("章号过大")
             require(first >= 1 && last >= first && last - first < 1000) { "章节范围无效：$term" }
-            val found = book.chapters.indices.filter { chapterNumber(book.chapters[it], it) in first..last }
-            val missing = (first..last).toSet() - found.map { chapterNumber(book.chapters[it], it) }.toSet()
+            val found = book.chapters.indices.filter {
+                matchableChapterNumber(book, book.chapters[it], it)?.let { number -> number in first..last } == true
+            }
+            val missing = (first..last).toSet() - found.mapNotNull {
+                matchableChapterNumber(book, book.chapters[it], it)
+            }.toSet()
             require(missing.isEmpty()) { "没有找到第 ${missing.take(5).joinToString("、")} 章" }
-            if (first == last) require(found.size == 1) { "存在多个第 $first 章，请使用范围明确包含同号章节" }
+            if (rejectAmbiguous && first == last) {
+                require(found.size == 1) { "存在多个第 $first 章，请使用范围明确包含同号章节" }
+            }
             selected.addAll(found)
         }
         require(selected.size in 1..100) { "每批请选择 1–100 章" }
@@ -304,7 +346,7 @@ object SynthesisPayload {
             val revision = AudioLibrary.sha256("${chapter.id}:$hash:reader-canonical+OpenCC-t2s-v1:reader-sentence-bounded160-v1".toByteArray())
             ids.put(chapter.id)
             chapters.put(JSONObject().put("id", chapter.id).put("book_id", book.id).put("book_title", book.title)
-                .put("chapter_index", index).put("chapter_number", chapterNumber(chapter, index)).put("title", chapter.title)
+                .put("chapter_index", index).put("chapter_number", matchableChapterNumber(book, chapter, index) ?: 0).put("title", chapter.title)
                 .put("canonical_text", text).put("source_sha256", hash).put("current_revision", revision).put("segments", JSONArray()))
         }
         val label = if (indices.size == 1) book.chapters[indices.first()].title else "${book.chapters[indices.first()].title} 等 ${indices.size} 章"
@@ -313,6 +355,6 @@ object SynthesisPayload {
                 .put("book_id", book.id).put("book_title", book.title.take(100)).put("voice", voiceName.take(100)).put("chapters", indices.size))
             .put("payload", JSONObject().put("request", JSONObject().put("book_id", book.id).put("chapter_ids", ids)
                 .put("voice_preset_version_id", voiceId).put("mode", "reuse").put("inline_chapters", chapters)
-                .put("export", JSONObject().put("speed", speed.toDouble()).put("pause_ms", 180).put("normalize_loudness", true))))
+                .put("export", JSONObject().put("speed", speed.toDouble()).put("pause_ms", 180).put("normalize_loudness", false))))
     }
 }

@@ -38,7 +38,9 @@ def validate_export(value):
         raise DomainError("pause_ms 必须为 0–2000 整数", details={"field": "pause_ms"})
     if value.get("format", "m4a") != "m4a":
         raise DomainError("首版仅支持 m4a 成品")
-    normalize = value.get("normalize_loudness", True)
+    # Preserve the model's natural dynamics by default.  Callers can still
+    # opt into the EBU-R128 export pass explicitly with true.
+    normalize = value.get("normalize_loudness", False)
     if type(normalize) is not bool:
         raise DomainError(
             "normalize_loudness 必须为布尔值", details={"field": "normalize_loudness"}
@@ -52,7 +54,7 @@ def validate_export(value):
 
 
 def create_preset(db, settings, name, speaker, instruct, export):
-    if not is_clone_speaker(speaker) and speaker != "zonos:haoran":
+    if not is_clone_speaker(speaker):
         raise DomainError("请选择已发布的 ZONOS3 音色", details={"field": "speaker"})
     if (
         not name.strip()

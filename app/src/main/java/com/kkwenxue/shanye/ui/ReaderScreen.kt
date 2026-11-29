@@ -36,6 +36,7 @@ import com.kkwenxue.shanye.reader.*
 import com.kkwenxue.shanye.audio.AudioPlayback
 import com.kkwenxue.shanye.tts.LocalTtsLivePhase
 import com.kkwenxue.shanye.tts.LocalTtsLivePlayback
+import com.kkwenxue.shanye.tts.LocalTtsSynthesisService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -143,6 +144,31 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
             withContext(Dispatchers.IO){OnlineChapterPrefetchWorker.enqueue(context, loaded, chapter)}
         } catch (cancelled: CancellationException) { throw cancelled
         } catch (error: Exception) {
+            val message = error.message.orEmpty()
+            // A source refresh can replace source-site chapter IDs with the
+            // catalog's canonical IDs. Older books then get a 404 even
+            // though the titled chapter still exists in the current
+            // directory. Refresh once and remap by title before showing an
+            // error to the reader.
+            if (message.contains("章节目录已更新") ||
+                message.contains("章节目录版本已变化") ||
+                message.contains("章节不在当前目录中") ||
+                message.contains("章节不存在") ||
+                message.contains("重新打开")) {
+                val oldTitle = book.chapters.getOrNull(chapter)?.title
+                val refreshed = runCatching {
+                    withContext(Dispatchers.IO) { OnlineChapterStore(context).refreshManifest(book) }
+                }.getOrNull()
+                if (refreshed != null) {
+                    book = refreshed
+                    chapter = refreshed.chapters.indexOfFirst { it.title == oldTitle }
+                        .takeIf { it >= 0 }
+                        ?: chapter.coerceIn(refreshed.chapters.indices)
+                    chapterError = null
+                    chapterRetry++
+                    return@LaunchedEffect
+                }
+            }
             chapterError = error.message ?: "章节加载失败"
         }
         loadingChapter = false
@@ -206,7 +232,17 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
             initialChapterIndex=entryChapter,initialTextOffset=entryPage.start,resumeArtifactId=resumeArtifact,onRead={item,offset ->
             item.readingAnchor(offset).positionIn(book)?.let { moveTo(it,fromAudio=true,saveAsReading=true) }
         }, onLocalProgress={ index, offset ->
-            if (index in book.chapters.indices) store.savePosition(book,index,offset)
+            if (index in book.chapters.indices) {
+                // Follow the reader without closing the player sheet. The
+                // normal moveTo helper also dismisses the sheet, which is
+                // correct for an explicit "locate original" action but not
+                // for a live playback callback.
+                followAudio = true
+                chapter = index
+                jumpOffset = offset
+                reader.followAudioTo(index, offset)
+                store.savePosition(book, index, offset)
+            }
         }, onLocalRead={ index, offset ->
             if (index in book.chapters.indices) {
                 moveTo(ReadingPosition(index, offset), fromAudio=true, saveAsReading=true)
@@ -314,33 +350,33 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                 }
             }
         }
-        if(activeAudio!=null && !controls && selectedSentence==null && sheet==null) {
-            Row(Modifier.align(Alignment.BottomCenter).padding(bottom=46.dp).background(colors.panel,RoundedCornerShape(24.dp)),verticalAlignment=Alignment.CenterVertically) {
-                IconAction(if(AudioPlayback.playing) "pause" else "play",if(AudioPlayback.playing) "暂停听书" else "继续听书",Accent) {
-                    AudioPlayback.command(context,if(AudioPlayback.playing) "pause" else "resume")
-                }
-                Text("听书 · ${audioTime(AudioPlayback.position)} / ${audioTime(activeAudio.durationMs)}",Modifier.clickable {sheet="activeAudio"}.padding(end=12.dp),fontSize=11.sp,color=colors.ink)
-                Box(Modifier.width(1.dp).height(16.dp).background(colors.muted.copy(.25f)))
-                IconAction("close","退出听书",colors.muted) {
-                    followAudio=false
-                    hint=false
-                    AudioPlayback.command(context,"stop")
-                }
-            }
+        val readerAudioActive = activeAudio != null || liveTtsForBook != null
+        if(readerAudioActive && !controls && selectedSentence==null && sheet==null) {
+            val imported = activeAudio
+            val live = liveTtsForBook
+            ReaderAudioMiniBar(
+                colors = colors,
+                title = if (imported != null) "已有音频" else "本地实时",
+                detail = if (imported != null) "${audioTime(AudioPlayback.position)} / ${audioTime(imported.durationMs)}"
+                    else live?.status?.ifBlank { "本地朗读中" } ?: "本地朗读中",
+                currentText = if (imported != null) audioCue?.text else live?.currentText,
+                isPlaying = imported?.let { AudioPlayback.playing } ?: true,
+                onToggle = if (imported != null) {
+                    { AudioPlayback.command(context, if (AudioPlayback.playing) "pause" else "resume") }
+                } else {
+                    { LocalTtsSynthesisService.stop(context) }
+                },
+                onOpen = { sheet = "activeAudio" },
+                onClose = {
+                    followAudio = false
+                    hint = false
+                    if (imported != null) AudioPlayback.command(context, "stop")
+                    else LocalTtsSynthesisService.stop(context)
+                },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 46.dp),
+            )
         }
-        if(liveTtsForBook!=null && activeAudio==null && !controls && selectedSentence==null && sheet==null) {
-            Row(Modifier.align(Alignment.BottomCenter).padding(bottom=46.dp).background(colors.panel,RoundedCornerShape(20.dp)).padding(horizontal=14.dp, vertical=10.dp),
-                verticalAlignment=Alignment.CenterVertically) {
-                Column(Modifier.widthIn(max=260.dp)) {
-                    Text(liveTtsForBook.status.ifBlank { "本地朗读中" }, fontSize=10.sp, color=Accent)
-                    Text(liveTtsForBook.currentText?.trim().takeUnless { it.isNullOrBlank() } ?: "正在生成下一句…",
-                        Modifier.padding(top=3.dp), maxLines=2, overflow=TextOverflow.Ellipsis,
-                        fontFamily=Serif, fontSize=13.sp, color=colors.ink)
-                }
-                IconAction("audio","打开播放器",Accent) { sheet="activeAudio" }
-            }
-        }
-        if(hint && !controls && activeAudio==null) {
+        if(hint && !controls && !readerAudioActive) {
             Text("轻点中央唤出菜单 · 长按一句发表评论",Modifier.align(Alignment.BottomCenter).padding(bottom=58.dp).background(colors.ink.copy(.88f),RoundedCornerShape(24.dp)).padding(horizontal=18.dp,vertical=11.dp),fontSize=11.sp,color=colors.paper)
         }
         if(toast.isNotEmpty()) {

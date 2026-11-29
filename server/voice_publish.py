@@ -65,6 +65,6 @@ def publish_reference(db, settings, payload):
             db.execute('INSERT OR IGNORE INTO voice_clone_refs VALUES (?,?,?,?,?,?,?,?)',
                 (identifier,voice['audio_path'],transcript,0,voice['audio_sha256'],round(duration*1000),1,time.time()))
             db.execute('INSERT OR IGNORE INTO presets VALUES (?,?,?,?,?,?,?)',
-                (preset,name,speaker,NARRATOR_INSTRUCTION,encoded(dict(speed=1.,pause_ms=180,format='m4a',normalize_loudness=True)),time.time(),1))
+                (preset,name,speaker,NARRATOR_INSTRUCTION,encoded(dict(speed=1.,pause_ms=180,format='m4a',normalize_loudness=False)),time.time(),1))
             atomic_bytes(manifest_path,json.dumps(manifest,ensure_ascii=False,indent=2).encode())
     return dict(id=preset,speaker=speaker,name=name,message=f'已创建音色「{name}」，可以选择章节试听。')

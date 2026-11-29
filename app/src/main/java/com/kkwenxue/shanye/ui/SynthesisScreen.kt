@@ -38,7 +38,9 @@ private data class SynthesisVoice(val id: String, val name: String, val custom: 
 
 private val NarratorVoices = listOf(
     SynthesisVoice("clone-linchuan-zonos3-v1", "林川 · 克隆音色", custom = true),
-    SynthesisVoice("zonos3-haoran-v1", "Haoran · 中文男声")
+    SynthesisVoice("clone-nianqingshuoshuren-zonos3-v1", "年轻说书人 · 服务器预置", custom = true),
+    SynthesisVoice("clone-nianqingshuoshuren2-zonos3-v1", "年轻说书人2 · 服务器预置", custom = true),
+    SynthesisVoice("clone-shuoshuxiansheng-zonos3-v1", "说书先生 · 服务器预置", custom = true)
 )
 
 // Keep the relay request's stable preset ID internal to the selection label.
@@ -80,9 +82,10 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
     var expression by rememberSaveable(selectedBookId) { mutableStateOf(
         SynthesisPayload.chapterNumber(selectedBook.chapters[startingIndex], startingIndex).toString()
     ) }
+    var matchedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
     var selectedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
     var parsedExpression by remember(selectedBookId) { mutableStateOf("") }
-    var voiceId by rememberSaveable { mutableStateOf(NarratorVoices.first().id) }
+    var voiceId by rememberSaveable { mutableStateOf("clone-nianqingshuoshuren2-zonos3-v1") }
     var exportSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
     var bookMenu by remember { mutableStateOf(false) }
     var voiceMenu by remember { mutableStateOf(false) }
@@ -128,7 +131,9 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
         }
     }
     LaunchedEffect(Unit) {
-        if (SynthesisVoices.none { it.id == voiceId }) voiceId = NarratorVoices.first().id
+        if (voiceId == "clone-shuoshuren-zonos3-v1" || voiceId == "clone-shuoshuxiansheng-zonos3-v1" || SynthesisVoices.none { it.id == voiceId }) {
+            voiceId = "clone-nianqingshuoshuren2-zonos3-v1"
+        }
         try { connection = withContext(Dispatchers.IO) { repository.settings.load() } }
         catch (_: Exception) { networkError = "服务器设置无法读取，请重新填写接入凭据" }
         initialized = true
@@ -217,18 +222,37 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                         Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically) {
                             Text("每批最多 100 章", Modifier.weight(1f), color=WorkbenchMuted, fontSize=11.sp)
                             TextButton(enabled=!busy, onClick={
-                                runCatching { SynthesisPayload.resolve(selectedBook, expression) }.onSuccess {
-                                    selectedIndices=it; parsedExpression=expression
+                                runCatching { SynthesisPayload.resolveCandidates(selectedBook, expression) }.onSuccess {
+                                    matchedIndices=it; selectedIndices=it; parsedExpression=expression
                                 }.onFailure { error -> scope.launch { snackbar.showSnackbar(error.message ?: "章号无效") } }
                             }) { Text("解析章节", color=WorkbenchAccent) }
                         }
                     }
-                    if (selectedIndices.isNotEmpty() && expression == parsedExpression) {
-                        item { Text("已匹配 ${selectedIndices.size} 章", fontWeight=FontWeight.Medium, fontSize=13.sp, color=WorkbenchWhite) }
-                        items(selectedIndices, key={selectedBook.chapters[it].id}) { index ->
-                            Row(Modifier.fillMaxWidth().background(WorkbenchWhite.copy(.06f), RoundedCornerShape(10.dp)).padding(12.dp), verticalAlignment=Alignment.CenterVertically) {
-                                Glyph("check", WorkbenchAccent, size=17.dp)
-                                Text(selectedBook.chapters[index].title, Modifier.padding(start=10.dp).weight(1f), fontSize=13.sp, color=WorkbenchWhite)
+                    if (expression == parsedExpression && matchedIndices.isNotEmpty()) {
+                        item {
+                            Text("已匹配 ${matchedIndices.size} 章 · 已选 ${selectedIndices.size} 章", fontWeight=FontWeight.Medium, fontSize=13.sp, color=WorkbenchWhite)
+                            Text("可取消不需要的章节，派发时只处理已选章节", Modifier.padding(top=5.dp), fontSize=11.sp, color=WorkbenchMuted)
+                        }
+                        items(matchedIndices, key={selectedBook.chapters[it].id}) { index ->
+                            val checked = index in selectedIndices
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .background(WorkbenchWhite.copy(if (checked) .06f else .025f), RoundedCornerShape(10.dp))
+                                    .clickable(enabled=!busy) {
+                                        selectedIndices = if (checked) selectedIndices - index else (selectedIndices + index).distinct().sorted()
+                                    }
+                                    .padding(8.dp),
+                                verticalAlignment=Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked=checked,
+                                    onCheckedChange={ value ->
+                                        selectedIndices = if (value) (selectedIndices + index).distinct().sorted() else selectedIndices - index
+                                    },
+                                    enabled=!busy,
+                                    colors=CheckboxDefaults.colors(checkedColor=WorkbenchAccent, uncheckedColor=WorkbenchMuted)
+                                )
+                                Text(selectedBook.chapters[index].title, Modifier.padding(start=4.dp).weight(1f), fontSize=13.sp, color=if (checked) WorkbenchWhite else WorkbenchMuted)
                                 Text("${selectedBook.chapters[index].text.length} 字", fontSize=10.sp, color=WorkbenchMuted)
                             }
                         }
@@ -260,12 +284,11 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                         Text("自然停顿 · 统一音量", Modifier.padding(top=10.dp), color=WorkbenchMuted, fontSize=11.sp)
                     }
                     item {
-                        Button(enabled=!busy && connection != null && expression.isNotBlank() && SynthesisVoices.any { it.id == voiceId },
+                        Button(enabled=!busy && connection != null && expression == parsedExpression && selectedIndices.isNotEmpty() && SynthesisVoices.any { it.id == voiceId },
                             modifier=Modifier.fillMaxWidth().height(52.dp), shape=RoundedCornerShape(14.dp), onClick={
                                 val config=connection ?: return@Button
                                 runAction {
-                                    val indices=SynthesisPayload.resolve(selectedBook, expression)
-                                    selectedIndices=indices; parsedExpression=expression
+                                    val indices=selectedIndices
                                     val selected=SynthesisVoices.first { it.id == voiceId }
                                     val key=withContext(Dispatchers.IO) {
                                         repository.prepare(config, selectedBook, indices, selected.id, selected.name, exportSpeed).also {

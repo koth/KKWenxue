@@ -183,6 +183,25 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
         return load(online.id).singleOrNull() ?: online.also { save(it) }
     }
 
+    /** Remove a book and all of its local catalog, cache, and sync state. */
+    fun deleteBook(bookId: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("online_chapter_cache", "book_id=?", arrayOf(bookId))
+            db.delete("protected_chapters", "book_id=?", arrayOf(bookId))
+            db.delete("sync_jobs", "book_id=?", arrayOf(bookId))
+            db.delete("online_bindings", "book_id=?", arrayOf(bookId))
+            db.delete("revision_chapters", "revision_row_id IN (SELECT rowid FROM book_revisions WHERE book_id=?)", arrayOf(bookId))
+            db.delete("book_revisions", "book_id=?", arrayOf(bookId))
+            db.delete("chapters", "book_id=?", arrayOf(bookId))
+            db.delete("books", "id=?", arrayOf(bookId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     internal fun linkLegacy(legacyId: String, online: Book): Book {
         val db = writableDatabase
         val old = load(legacyId).singleOrNull()
@@ -255,6 +274,12 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
         if (it.moveToFirst()) OnlineSyncStatus(it.getString(0), it.getString(1), it.getLong(2), it.getString(3), it.getLong(4))
         else OnlineSyncStatus("idle")
     }
+
+    /** Source selected by catalog for older books whose books.remote_source was not persisted. */
+    internal fun onlineSource(bookId: String): String? = readableDatabase.rawQuery(
+        "SELECT source FROM online_bindings WHERE book_id=?",
+        arrayOf(bookId)
+    ).use { if (it.moveToFirst()) it.getString(0) else null }
 
     internal fun rollbackHeld(bookId: String): Boolean = readableDatabase.rawQuery(
         "SELECT rollback_hold FROM online_bindings WHERE book_id=?", arrayOf(bookId)

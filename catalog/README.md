@@ -39,9 +39,11 @@ shanye-catalog stats
 | --- | --- | --- |
 | GET | `/healthz` | 存活 |
 | GET | `/v1/catalog/stats` | 总数、分类分布、最近同步 |
+| GET | `/v1/catalog/sources` | catalog 管理的来源站注册表（名称、地址、启用状态和优先级） |
 | GET | `/v1/catalog/search?q=&limit=&cursor=` | 书名/作者 LIKE 搜索 |
 | GET | `/v1/catalog/books?category=&status=&sort=updated\|words&limit=&cursor=` | 列表 |
 | GET | `/v1/catalog/books/{id}` | 单本详情 |
+| GET | `/v1/catalog/books/{id}/sources` | 该书在每个已注册来源的绑定、外站 ID 和可用状态。来源选择由 App 保存 |
 
 ## 测试
 

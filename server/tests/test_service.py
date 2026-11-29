@@ -18,7 +18,7 @@ from server.artifacts import available, create_bundle
 from server.catalog import DomainError, import_sqlite, resolve
 from server.cli import create_demo, import_artifact, audit
 from server.config import ENGINE, Settings
-from server.voices import DEFAULT_PRESET_ID, DEFAULT_CLONE_ID, HAORAN_PRESET_ID
+from server.voices import DEFAULT_PRESET_ID, DEFAULT_CLONE_ID
 from server.tests.fixtures import install_test_voice
 from server.db import initialize, connect, backup
 from server.jobs import submit, detail, action, claim, release, recover, assert_owner
@@ -198,11 +198,19 @@ class ServiceTests(unittest.TestCase):
         client = TestClient(create_app(self.settings))
         client.headers["X-Service-Token"] = self.settings.token_file.read_text()
         presets = client.get("/api/v1/presets").json()["items"]
-        self.assertEqual({DEFAULT_PRESET_ID, HAORAN_PRESET_ID, saved}, {p["id"] for p in presets})
+        self.assertEqual({DEFAULT_PRESET_ID, "clone-linchuan-zonos3-v1", saved}, {p["id"] for p in presets})
         self.assertTrue(all("<|endofprompt|>" not in p["instruct"] for p in presets))
         caps = client.get("/api/v1/voices").json()
         self.assertEqual(ENGINE, caps["engine"])
-        self.assertEqual(['zonos:haoran'],[v['speaker'] for v in caps['voices']])
+        self.assertEqual(
+            [
+                'clone:linchuan-zonos3-v1',
+                'clone:nianqingshuoshuren-zonos3-v1',
+                'clone:nianqingshuoshuren2-zonos3-v1',
+                'clone:shuoshuxiansheng-zonos3-v1',
+            ],
+            [v['speaker'] for v in caps['voices']],
+        )
         self.assertEqual(DEFAULT_PRESET_ID, caps["default_preset_id"])
         self.assertTrue(caps["voice_cloning"])
         request = self.request([self.chapters[0]["id"]])
@@ -216,6 +224,7 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(caps["reference_text_required"])
         self.assertEqual("clone:" + DEFAULT_CLONE_ID, new["config"]["generation"]["speaker"])
         self.assertEqual(1.0, new["config"]["export"]["speed"])
+        self.assertFalse(new["config"]["export"]["normalize_loudness"])
         for speaker in ("Dylan", "Uncle_Fu"):
             with self.assertRaises(DomainError):
                 create_preset(self.db, self.settings, "旧音色", speaker, "朗读。", {})
