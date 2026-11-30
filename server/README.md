@@ -2,7 +2,7 @@
 
 本地 React 页面与 Python 启动器只读加载本地阅读器 SQLite；提交选中章节后，经复用的 SSH 隧道发送到 FastAPI，GPU worker 合成，CPU 导出器生成音频。
 
-正式合成使用 ZONOS3-Mini 的原生 C++ / GGML CUDA 引擎，提供林川、年轻说书人、年轻说书人2和说书先生预置音色，默认年轻说书人2。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
+正式合成使用 ZONOS3-Mini 的原生 C++ / GGML CUDA 引擎，提供林川、说书先生和青年说书人预置音色，默认说书先生。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
 
 新任务默认保留模型原始动态（`export.normalize_loudness=false`）。显式开启 `true` 后，拼接与倍速处理后才会由 CPU 使用 FFmpeg 两遍响度处理，目标为单声道 -18 LUFS、PCM 真峰值 -2 dBTP，并检查 AAC 成品不超过 -1 dBTP。manifest 记录处理版本、输入/输出实测值；不足 400ms 的极短内容使用有界峰值增益。该设置只改变导出缓存键，复用原始 FLAC，不修改参考音频、克隆提示或文本时间索引。既有任务保持原配置，新任务默认不再做响度规整。
 
@@ -55,7 +55,7 @@ python3 -m local.launcher --open
 
 正式引擎为 ZONOS3-Mini C++/GGML CUDA，使用 `backbone-ptq.gguf` 和 `zac-keep2.gguf`。GPU worker 与 API/CPU 共用轻量 Python 3.11 环境，不依赖 Python torch、Transformers 或 Audio8 GPU 环境。原生进程由 GPU worker 拉起并常驻，通过 loopback HTTP 调用；中文 `cmn`，reference 模式，启用中文 LACI 对齐纠错与短句处理。所有新任务的引擎、权重版本、编码音色哈希和校验策略均冻结到快照，旧引擎缓存不会混用。
 
-配置入口见 `server/deploy/service.env.example`：`SHANYE_ZONOS_ROOT`、`SHANYE_ZONOS_PORT`、`SHANYE_ZONOS_TIMEOUT` 和 `SHANYE_SPEECH_VERIFY*`。内置音色为 **林川**、**年轻说书人** 和 **说书先生**，默认年轻说书人2。Web 工作台可另外上传新参考录音创建音色，见下方说明。原部署验收见 [记录](../reviews/zonos3-production-20261118/README.md)。
+配置入口见 `server/deploy/service.env.example`：`SHANYE_ZONOS_ROOT`、`SHANYE_ZONOS_PORT`、`SHANYE_ZONOS_TIMEOUT` 和 `SHANYE_SPEECH_VERIFY*`。内置音色为 **林川**、**说书先生** 和 **青年说书人**，默认说书先生。Web 工作台可另外上传新参考录音创建音色，见下方说明。原部署验收见 [记录](../reviews/zonos3-production-20261118/README.md)。
 
 原生引擎重启时，私有端口若尚未释放，会先等待至多 65 秒（不超过 `SHANYE_ZONOS_TIMEOUT`），再开始实际生成，避免瞬时端口占用耗尽排队片段的尝试次数。不连接或终止占用端口的其他进程。宽容校验与队列恢复验收见 [记录](../reviews/tts-tolerant-qa-20261118/README.md)。
 
@@ -70,7 +70,7 @@ cd /home/jetson/workspace/shanye-tts-service/app
 ../.api-venv/bin/python -m server.cli check-storage
 ```
 
-初始化创建服务库和权限为 0600 的服务凭据，安装林川、年轻说书人、年轻说书人2和说书先生预设，默认使用年轻说书人2。新服务器还需发布预编码音色文件和 voices.json；没有缓存时不能提交任务。书籍和任务须显式导入。元数据放本机 Linux 文件系统，模型和大文件放 `/home/jetson/workspace`。`check-storage` 实测临时文件 flush 和同目录替换，不能代替硬件断电保证。
+初始化创建服务库和权限为 0600 的服务凭据，安装林川、说书先生和青年说书人预设，默认使用说书先生。新服务器还需发布预编码音色文件和 voices.json；没有缓存时不能提交任务。书籍和任务须显式导入。元数据放本机 Linux 文件系统，模型和大文件放 `/home/jetson/workspace`。`check-storage` 实测临时文件 flush 和同目录替换，不能代替硬件断电保证。
 
 复制 `server/deploy/shanye-tts-*.service` 到 `~/.config/systemd/user/`，核对路径后：
 
@@ -115,7 +115,7 @@ python3 -m local.pull_book --book-id BOOK_ID --chapters 984-986
 
 ## 用参考音频克隆音色
 
-Web 工作台支持使用新 MP3/M4A/WAV 录音创建音色：展开「声音设置 → 用参考音频创建 ZONOS3 音色」，选择 3–30 秒干净单人录音，点击创建。逐字稿可选。首次由本机编码，随后将录音和参考码发布到服务器；新音色按文件名显示在旁白预设中，后续任务复用缓存。林川、年轻说书人、年轻说书人2、说书先生和已经生成的任务继续使用原有快照。
+Web 工作台支持使用新 MP3/M4A/WAV 录音创建音色：展开「声音设置 → 用参考音频创建 ZONOS3 音色」，选择 3–30 秒干净单人录音，点击创建。逐字稿可选。首次由本机编码，随后将录音和参考码发布到服务器；新音色按文件名显示在旁白预设中，后续任务复用缓存。林川、说书先生、青年说书人和已经生成的任务继续使用原有快照。
 
 本机编码器默认位于仓库 `tmp/zonos3-mini`：`build-metal/zac-encoder-cli`、`clone-models/zac-encoder.gguf`、`clone-models/ssl-teacher.gguf`。可通过 `SHANYE_ZONOS_ENCODER_ROOT` 指定该目录。编码结果按原音频 SHA-256 缓存在 `.workbench/reference-voices/`。仅当本机编码器可用、服务器支持预编码音色发布时，工作台展示上传入口；不需要 Jetson 加载 5.6 GB 的编码模型。
 
@@ -123,7 +123,7 @@ Web 工作台支持使用新 MP3/M4A/WAV 录音创建音色：展开「声音设
 
 一次性准备林川：使用官方 `zac-encoder-cli`，载入 `zac-encoder.gguf` 和 `ssl-teacher.gguf`，将干净单人录音编码成 `LinChuan.codes.npy`（普通 `[T,10]` 编码）；可额外用 `spk-encoder-cli` 保存 `LinChuan.embedding.npy`。编码完成后只将录音、编码和哈希清单发布到服务端。正式合成走 reference 模式，优先复用同名 `.codes.npy`，无需部署约 5.6GB 的克隆编码模型。它是音色参考编码，不是微调模型。
 
-同目录文件结构：`LinChuan.mp3` / `LinChuan.codes.npy`、`年轻说书人.mp3` / `年轻说书人.codes.npy`、`年轻说书人2.mp3` / `年轻说书人2.codes.npy`、`说书先生.mp3` / `说书先生.codes.npy` 及 `voices.json`；工作台上传的新录音使用 `upload-<内容身份>.wav` 与同名 `.codes.npy`。清单冻结 speaker、native_name、相对于音频根目录的 audio_path/codes_path 和各自 SHA-256。可选的 `.embedding.npy` 不会额外显示为音色。参考转写留在清单供审计；ZONOS3 的 reference 模式不需要将逐字稿输入生成模型。
+同目录文件结构：`LinChuan.mp3` / `LinChuan.codes.npy`、`青年说书人1.mp3` / `青年说书人1.codes.npy`、`青年说书人2.mp3` / `青年说书人2.codes.npy` 及 `voices.json`；工作台上传的新录音使用 `upload-<内容身份>.wav` 与同名 `.codes.npy`。清单冻结 speaker、native_name、相对于音频根目录的 audio_path/codes_path 和各自 SHA-256。可选的 `.embedding.npy` 不会额外显示为音色。参考转写留在清单供审计；ZONOS3 的 reference 模式不需要将逐字稿输入生成模型。
 
 逐段生成后使用常驻 CPU ASR 粗查明显的大段漏读和增词；小幅差异放行并留记录，严重异常才有限重试，缺段不能发布成完整章节。ASR 容忍同音字，不能替代人名、多音字的人工听评。音色、权重或策略变化须发布新版本，不覆盖既有任务快照。
 

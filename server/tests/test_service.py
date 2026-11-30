@@ -205,9 +205,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(
             [
                 'clone:linchuan-zonos3-v1',
-                'clone:nianqingshuoshuren-zonos3-v1',
-                'clone:nianqingshuoshuren2-zonos3-v1',
-                'clone:shuoshuxiansheng-zonos3-v1',
+                'clone:shuoshuxiansheng-zonos3-v2',
+                'clone:nianqingshuoshuren-zonos3-v2',
             ],
             [v['speaker'] for v in caps['voices']],
         )

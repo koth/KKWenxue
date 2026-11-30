@@ -149,6 +149,9 @@ def initialize(settings: Settings):
                 ("clone-story-zonos3-v1",),
                 ("clone-chenyaowen-zonos3-v1",),
                 ("clone-shuoshuren-zonos3-v1",),
+                ("clone-nianqingshuoshuren-zonos3-v1",),
+                ("clone-nianqingshuoshuren2-zonos3-v1",),
+                ("clone-shuoshuxiansheng-zonos3-v1",),
                 (HAORAN_PRESET_ID,),
             ],
         )

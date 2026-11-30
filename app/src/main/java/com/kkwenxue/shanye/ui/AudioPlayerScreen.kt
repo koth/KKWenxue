@@ -54,11 +54,8 @@ private val PlayerPanel = WorkbenchPanel
 private data class LocalVoiceOption(val id: String, val name: String)
 private val LocalVoiceOptions = listOf(
     LocalVoiceOption("clone-linchuan-zonos3-v1", "林川"),
-    LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v1", "年轻说书人"),
-    LocalVoiceOption("clone-nianqingshuoshuren2-zonos3-v1", "年轻说书人2"),
-    LocalVoiceOption("clone-qingnianshuoshuren1-zonos3-v1", "青年说书人1"),
-    LocalVoiceOption("clone-qingnianshuoshuren2-zonos3-v1", "青年说书人2"),
-    LocalVoiceOption("clone-shuoshuxiansheng-zonos3-v1", "说书先生")
+    LocalVoiceOption("clone-shuoshuxiansheng-zonos3-v2", "说书先生"),
+    LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v2", "青年说书人")
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -173,7 +170,10 @@ internal fun AudioPlayerScreen(
                 "selected_voice_id",
                 LocalTtsRuntime.DEFAULT_VOICE_ID
             )?.let { id ->
-                if (id == "clone-shuoshuren-zonos3-v1" || id == "clone-shuoshuxiansheng-zonos3-v1") {
+                if (id == "clone-shuoshuren-zonos3-v1" ||
+                    id == "clone-shuoshuxiansheng-zonos3-v1" ||
+                    id == "clone-nianqingshuoshuren-zonos3-v1" ||
+                    id == "clone-nianqingshuoshuren2-zonos3-v1") {
                     LocalTtsRuntime.DEFAULT_VOICE_ID
                 } else id
             }?.takeIf { id -> LocalVoiceOptions.any { it.id == id } }

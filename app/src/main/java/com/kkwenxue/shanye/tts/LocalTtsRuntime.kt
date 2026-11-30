@@ -696,7 +696,7 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
 
     companion object {
         const val SAMPLE_RATE = 44100
-        const val DEFAULT_VOICE_ID = "clone-nianqingshuoshuren2-zonos3-v1"
+        const val DEFAULT_VOICE_ID = "clone-shuoshuxiansheng-zonos3-v2"
         const val PAUSE_RULE_REVISION = "phrase-pauses-v1-tts-text-normalization-v4"
         private const val MIN_FREE_BYTES = 128L * 1024 * 1024
         private const val TARGET_PIECE_CHARS = 120

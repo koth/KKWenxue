@@ -10,9 +10,8 @@ val localTtsVoiceDir = providers.gradleProperty("shanyeZonosVoiceDir").orNull
 val localTtsAssets = layout.buildDirectory.dir("generated/localTtsAssets")
 val localTtsVoiceAssets = listOf(
     Triple("林川", "林川.mp3", "林川.txt") to "LinChuan.codes.npy",
-    Triple("年轻说书人", "年轻说书人.mp3", "年轻说书人.txt") to "年轻说书人.codes.npy",
-    Triple("年轻说书人2", "年轻说书人2.mp3", "年轻说书人2.txt") to "年轻说书人2.codes.npy",
-    Triple("说书先生", "说书先生.mp3", "说书先生.txt") to "说书先生.codes.npy"
+    Triple("说书先生", "青年说书人1.mp3", "青年说书人1.txt") to "青年说书人1.codes.npy",
+    Triple("青年说书人", "青年说书人2.mp3", "青年说书人2.txt") to "青年说书人2.codes.npy"
 )
 // Android local synthesis only consumes the encoded code files. Keep the source
 // MP3/TXT files in sounds for regeneration and reference metadata, but package
@@ -30,8 +29,8 @@ android {
         applicationId = "com.kkwenxue.shanye"
         minSdk = 26
         targetSdk = 35
-        versionCode = 55
-        versionName = "0.9.35"
+        versionCode = 56
+        versionName = "0.9.36"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -81,7 +80,7 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
                 "缺少预编码声线：${encoded.absolutePath}"
             }
         }
-        logger.lifecycle("已绑定本地声线：林川、年轻说书人、年轻说书人2、青年说书人1、青年说书人2、说书先生")
+        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人")
     }
 }
 

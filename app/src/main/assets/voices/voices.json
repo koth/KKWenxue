@@ -7,34 +7,16 @@
       "reference_text": "林川推开那扇老旧的木门时，山谷里还笼着一层薄雾。远处的河水缓缓流过，偶尔传来几声鸟鸣。他站在门前，没有立刻往前走。"
     },
     {
-      "speaker": "clone:nianqingshuoshuren-zonos3-v1",
-      "name": "年轻说书人",
-      "codes_path": "voices/年轻说书人.codes.npy",
-      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己，此刻女鬼正在盯着自己。"
-    },
-    {
-      "speaker": "clone:nianqingshuoshuren2-zonos3-v1",
-      "name": "年轻说书人2",
-      "codes_path": "voices/年轻说书人2.codes.npy",
-      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己，此刻女鬼正在盯着自己。"
-    },
-    {
-      "speaker": "clone:qingnianshuoshuren1-zonos3-v1",
-      "name": "青年说书人1",
-      "codes_path": "voices/青年说书人1.codes.npy",
-      "reference_text": "“哥们，你看看这是多少。”杨逍指着计价器问。司机师傅憨厚地笑了笑，随即将手伸进裤子右侧的那个小口袋，从里面摸出来一个车钥匙那么大的、小型的黑色遥控器。"
-    },
-    {
-      "speaker": "clone:qingnianshuoshuren2-zonos3-v1",
-      "name": "青年说书人2",
-      "codes_path": "voices/青年说书人2.codes.npy",
-      "reference_text": "“哥们，你看看这是多少。”杨逍指着计价器问。司机师傅憨厚地笑了笑，随即将手伸进裤子右侧的那个小口袋，从里面摸出来一个车钥匙那么大的、小型的黑色遥控器。"
-    },
-    {
-      "speaker": "clone:shuoshuxiansheng-zonos3-v1",
+      "speaker": "clone:shuoshuxiansheng-zonos3-v2",
       "name": "说书先生",
-      "codes_path": "voices/说书先生.codes.npy",
-      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己，此刻女鬼正在盯着自己。"
+      "codes_path": "voices/青年说书人1.codes.npy",
+      "reference_text": "这三年来，他受尽冷眼，尝遍屈辱。\n可谁也没有想到，那枚沉寂了整整三年的古戒，竟在这一刻，微微颤动起来。\n下一瞬，一股恐怖的气息，冲天而起！"
+    },
+    {
+      "speaker": "clone:nianqingshuoshuren-zonos3-v2",
+      "name": "青年说书人",
+      "codes_path": "voices/青年说书人2.codes.npy",
+      "reference_text": "“哥们，你看看这是多少。” 杨逍指着计价器问。司机师傅憨厚的笑了笑，随即从将手伸进裤子右侧的那个小口袋，从里面摸出来一个车钥匙那么大的，小型的黑色遥控器。"
     }
   ]
 }
