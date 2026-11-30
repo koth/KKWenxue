@@ -81,11 +81,21 @@ internal fun AudioPlayerScreen(
     if (visible.isEmpty() && shelfBooks.isEmpty()) {
         OverlaySystemBars(SystemBarsMode.PLAYER)
         BackHandler { onClose(null) }
-        Box(Modifier.fillMaxSize().background(PlayerPanel).windowInsetsPadding(WindowInsets.systemBars), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(NightTop, NightMiddle, NightBottom)))
+                .windowInsetsPadding(WindowInsets.systemBars),
+            contentAlignment = Alignment.Center
+        ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
-                Text("还没有听书内容", color = PlayerWhite, fontSize = 22.sp, fontFamily = Serif)
-                Text("请先从在线书库导入书籍，再导入对应的听书包。", Modifier.padding(top = 10.dp), color = PlayerMuted, fontSize = 13.sp, textAlign = TextAlign.Center)
-                TextButton(onClick = { onClose(null) }, modifier = Modifier.padding(top = 12.dp)) { Text("返回书架", color = PlayerAccent) }
+                Box(Modifier.size(68.dp).background(PlayerWhite.copy(alpha = .06f), CircleShape), contentAlignment = Alignment.Center) {
+                    Glyph("audio", PlayerAccent, size = 32.dp)
+                }
+                Text("还没有听书内容", Modifier.padding(top = 22.dp), color = PlayerWhite, fontSize = 23.sp, fontFamily = Serif)
+                Text("请先从在线书库导入书籍，再导入对应的听书包。", Modifier.padding(top = 12.dp),
+                    color = PlayerMuted, fontSize = 13.sp, lineHeight = 21.sp, textAlign = TextAlign.Center)
+                TextButton(onClick = { onClose(null) }, modifier = Modifier.padding(top = 16.dp)) {
+                    Text("返回书架", color = PlayerAccent)
+                }
             }
         }
         return
@@ -352,8 +362,13 @@ internal fun AudioPlayerScreen(
     BackHandler { if (chooser != null) chooser = null else closePlayer() }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Brush.verticalGradient(
-        listOf(Color(0xFF2A1B1E), Color(0xFF49302F), Color(0xFF291A1E))
+        listOf(NightTop, NightMiddle, NightBottom)
     )).windowInsetsPadding(WindowInsets.systemBars)) {
+        val atmosphere = displayBook?.let { coverPalette(it.id).accent } ?: PlayerAccent
+        Box(
+            Modifier.align(Alignment.TopCenter).fillMaxWidth().height(470.dp)
+                .background(Brush.radialGradient(listOf(atmosphere.copy(alpha = .16f), Color.Transparent)))
+        )
         val artworkArea = (maxHeight - 440.dp).coerceAtLeast(248.dp)
         val artworkHeight = (artworkArea - 82.dp).coerceIn(144.dp, 260.dp)
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=24.dp)) {
@@ -379,18 +394,34 @@ internal fun AudioPlayerScreen(
                 },
                 onClose = ::closePlayer
             ) {
-                TextButton(enabled = !importing, onClick = ::openServerSynthesis) {
-                    Text("派发合成", fontSize = 11.sp, color = PlayerAccent)
-                }
-                TextButton(enabled = !importing, onClick = ::importAudio) {
-                    Text(if (importing) "导入中…" else "导入", fontSize = 11.sp, color = PlayerMuted)
+                var actionsOpen by remember { mutableStateOf(false) }
+                Box {
+                    IconAction("more", "听书更多操作", PlayerWhite, onClick = { actionsOpen = true })
+                    DropdownMenu(
+                        expanded = actionsOpen,
+                        onDismissRequest = { actionsOpen = false },
+                        modifier = Modifier.background(PlayerPanel)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("派发合成", color = if (importing) PlayerMuted else PlayerAccent) },
+                            enabled = !importing,
+                            onClick = { actionsOpen = false; openServerSynthesis() }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (importing) "导入听书包 · 导入中" else "导入听书包",
+                                    color = if (importing) PlayerMuted else PlayerWhite)
+                            },
+                            enabled = !importing,
+                            onClick = { actionsOpen = false; importAudio() }
+                        )
+                    }
                 }
             }
             if (workbenchMode == AudioWorkbenchMode.PLAYBACK && displayItem != null && displayBook != null) {
                 Column(Modifier.fillMaxWidth().height(artworkArea), horizontalAlignment=Alignment.CenterHorizontally) {
                     Spacer(Modifier.weight(1f))
-                    BookCover(displayBook, Modifier.width(artworkHeight * .735f).height(artworkHeight)
-                        .shadow(22.dp, RoundedCornerShape(10.dp)).clip(RoundedCornerShape(10.dp)))
+                    BookCover(displayBook, Modifier.width(artworkHeight * .735f).height(artworkHeight))
                     Spacer(Modifier.weight(1f))
                     if (liveSentence != null) {
                         Text("正在播 · 当前句", Modifier.fillMaxWidth().padding(horizontal=6.dp),
@@ -402,12 +433,11 @@ internal fun AudioPlayerScreen(
                         lineHeight=28.sp, color=PlayerWhite.copy(.88f), textAlign=TextAlign.Center)
                     Spacer(Modifier.height(12.dp))
                 }
-                Row(Modifier.fillMaxWidth().height(68.dp), horizontalArrangement=Arrangement.SpaceBetween,
-                    verticalAlignment=Alignment.CenterVertically) {
-                    PlayerAction("timer", timerLabel(), AudioPlayback.timerMode != 0) { chooser=PlayerChooser.TIMER }
-                    PlayerAction("speed", "语速 ${speedLabel(AudioPlayback.speed)}") { chooser=PlayerChooser.SPEED }
-                    PlayerAction("list", "目录 · ${chapters.size}") { chooser=PlayerChooser.CHAPTERS }
-                    PlayerAction("download", "导入", enabled=!importing, onClick=::importAudio)
+                Row(Modifier.fillMaxWidth().height(68.dp), horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    PlayerAction("timer", timerLabel(), AudioPlayback.timerMode != 0) { chooser = PlayerChooser.TIMER }
+                    PlayerAction("speed", "语速 ${speedLabel(AudioPlayback.speed)}") { chooser = PlayerChooser.SPEED }
+                    PlayerAction("list", "目录 · ${chapters.size}") { chooser = PlayerChooser.CHAPTERS }
                 }
                 Slider(
                     value=position.toFloat().coerceIn(0f, displayItem.durationMs.toFloat()),
@@ -430,14 +460,15 @@ internal fun AudioPlayerScreen(
                     horizontalArrangement=Arrangement.SpaceBetween) {
                     PlayerIcon("back15", "后退 15 秒", enabled=!preparing) { seek(position - 15000) }
                     PlayerIcon("previousChapter", "上一章", enabled=previous != null) { previous?.let { start(it, 0) } }
-                    Box(Modifier.size(74.dp).border(1.5.dp, PlayerWhite.copy(.42f), CircleShape).clip(CircleShape)
-                        .clickable(enabled=!preparing, role=Role.Button) {
+                    Box(Modifier.size(74.dp).shadow(10.dp, CircleShape, clip = false)
+                        .clip(CircleShape).background(PlayerWhite)
+                        .clickable(enabled = !preparing, role = Role.Button) {
                             if (isActive) AudioPlayback.command(context, if (isPlaying) "pause" else "resume")
                             else start(displayItem, position)
-                        }.semantics { contentDescription=if (preparing) "正在加载音频" else if (isPlaying) "暂停听书" else "播放听书" },
-                        contentAlignment=Alignment.Center) {
-                        if (preparing) CircularProgressIndicator(Modifier.size(28.dp), color=PlayerWhite, strokeWidth=2.dp)
-                        else Glyph(if (isPlaying) "playerPause" else "playerPlay", PlayerWhite, size=31.dp)
+                        }.semantics { contentDescription = if (preparing) "正在加载音频" else if (isPlaying) "暂停听书" else "播放听书" },
+                        contentAlignment = Alignment.Center) {
+                        if (preparing) CircularProgressIndicator(Modifier.size(28.dp), color = PlayerPanel, strokeWidth = 2.dp)
+                        else Glyph(if (isPlaying) "playerPause" else "playerPlay", PlayerPanel, size = 31.dp)
                     }
                     PlayerIcon("nextChapter", "下一章", enabled=next != null) { next?.let { start(it, 0) } }
                     PlayerIcon("next15", "前进 15 秒", enabled=!preparing) { seek(position + 15000) }
@@ -479,9 +510,6 @@ internal fun AudioPlayerScreen(
                     timerSelected = AudioPlayback.timerMode != 0,
                     speed = AudioPlayback.speed,
                     chaptersLabel = "目录 · ${localChapters.size}",
-                    fourthActionIcon = "download",
-                    fourthActionLabel = if (importing) "导入中…" else "导入",
-                    fourthActionEnabled = !importing,
                     previousEnabled = localPrevious != null,
                     nextEnabled = localNext != null,
                     voiceLabel = "本地音色 · ${LocalVoiceOptions.firstOrNull { it.id == localVoiceId }?.name ?: "说书先生"}",
@@ -489,7 +517,6 @@ internal fun AudioPlayerScreen(
                     onTimer = { chooser = PlayerChooser.TIMER },
                     onSpeed = { chooser = PlayerChooser.SPEED },
                     onChapters = { chooser = PlayerChooser.CHAPTERS },
-                    onFourthAction = ::importAudio,
                     onPrevious = { if (localPrevious != null) synthesizeLocalChapter(localChapterIndex - 1) },
                     onNext = { if (localNext != null) synthesizeLocalChapter(localChapterIndex + 1) },
                     onPlayPause = {
@@ -796,9 +823,6 @@ private fun UnifiedPlayerSurface(
     timerSelected: Boolean,
     speed: Float,
     chaptersLabel: String,
-    fourthActionIcon: String,
-    fourthActionLabel: String,
-    fourthActionEnabled: Boolean,
     previousEnabled: Boolean,
     nextEnabled: Boolean,
     voiceLabel: String,
@@ -806,7 +830,6 @@ private fun UnifiedPlayerSurface(
     onTimer: () -> Unit,
     onSpeed: () -> Unit,
     onChapters: () -> Unit,
-    onFourthAction: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onPlayPause: () -> Unit,
@@ -816,11 +839,7 @@ private fun UnifiedPlayerSurface(
 ) {
     Column(Modifier.fillMaxWidth().height(artworkArea), horizontalAlignment = Alignment.CenterHorizontally) {
         Spacer(Modifier.weight(1f))
-        BookCover(
-            book,
-            Modifier.width(artworkHeight * .735f).height(artworkHeight)
-                .shadow(22.dp, RoundedCornerShape(10.dp)).clip(RoundedCornerShape(10.dp))
-        )
+        BookCover(book, Modifier.width(artworkHeight * .735f).height(artworkHeight))
         Spacer(Modifier.weight(1f))
         currentLabel?.takeIf { it.isNotBlank() }?.let {
             Text(
@@ -848,13 +867,12 @@ private fun UnifiedPlayerSurface(
     }
     Row(
         Modifier.fillMaxWidth().height(68.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.SpaceAround,
         verticalAlignment = Alignment.CenterVertically
     ) {
         PlayerAction("timer", timerLabel, timerSelected, enabled = true, onClick = onTimer)
         PlayerAction("speed", "语速 ${speedLabel(speed)}", onClick = onSpeed)
         PlayerAction("list", chaptersLabel, enabled = true, onClick = onChapters)
-        PlayerAction(fourthActionIcon, fourthActionLabel, enabled = fourthActionEnabled, onClick = onFourthAction)
     }
     val sliderMax = duration.coerceAtLeast(1)
     Slider(
@@ -901,8 +919,9 @@ private fun UnifiedPlayerSurface(
         PlayerIcon("previousChapter", "上一章", enabled = previousEnabled, onClick = onPrevious)
         Box(
             Modifier.size(74.dp)
-                .border(1.5.dp, PlayerWhite.copy(.42f), CircleShape)
+                .shadow(10.dp, CircleShape, clip = false)
                 .clip(CircleShape)
+                .background(PlayerWhite)
                 .clickable(enabled = !preparing, role = Role.Button, onClick = onPlayPause)
                 .semantics {
                     contentDescription = if (preparing) "正在加载音频"
@@ -911,9 +930,9 @@ private fun UnifiedPlayerSurface(
             contentAlignment = Alignment.Center
         ) {
             if (preparing) {
-                CircularProgressIndicator(Modifier.size(28.dp), color = PlayerWhite, strokeWidth = 2.dp)
+                CircularProgressIndicator(Modifier.size(28.dp), color = PlayerPanel, strokeWidth = 2.dp)
             } else {
-                Glyph(if (isPlaying) "playerPause" else "playerPlay", PlayerWhite, size = 31.dp)
+                Glyph(if (isPlaying) "playerPause" else "playerPlay", PlayerPanel, size = 31.dp)
             }
         }
         PlayerIcon("nextChapter", "下一章", enabled = nextEnabled, onClick = onNext)

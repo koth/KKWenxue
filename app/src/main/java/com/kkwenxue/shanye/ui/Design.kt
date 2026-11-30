@@ -2,6 +2,7 @@ package com.kkwenxue.shanye.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -10,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
@@ -24,11 +26,24 @@ import androidx.compose.ui.unit.sp
 import com.kkwenxue.shanye.R
 import com.kkwenxue.shanye.data.Book
 
-val Paper = Color(0xFFF7F4ED)
-val Ink = Color(0xFF282D29)
-val Muted = Color(0xFF8B8E85)
+/** A restrained paper-and-ink palette shared by every non-reader surface. */
+val Paper = Color(0xFFFAF8F5)
+val SurfaceWarm = Color(0xFFFFFDF9)
+val SurfaceMuted = Color(0xFFF2EFE9)
+val Ink = Color(0xFF1F1E1C)
+val Muted = Color(0xFF746F66)
 val Accent = Color(0xFFA84E36)
-val Rule = Color(0xFFE7E4DB)
+val Rule = Color(0xFFE8E2D8)
+val Hairline = Color(0x141F1E1C)
+val Success = Color(0xFF657A5C)
+val Danger = Color(0xFFA34B3F)
+
+/** Night surfaces stay in the same ink family instead of introducing wine red. */
+val NightTop = Color(0xFF181C1A)
+val NightMiddle = Color(0xFF222824)
+val NightBottom = Color(0xFF151816)
+val NightPanel = Color(0xFF202622)
+
 val Serif = FontFamily(Font(R.font.reader_serif))
 
 data class ReaderColors(val paper: Color, val ink: Color, val muted: Color, val panel: Color)
@@ -93,68 +108,119 @@ fun Glyph(name: String, tint: Color = Ink, modifier: Modifier = Modifier, size: 
     }
 }
 
+internal data class CoverPalette(val base: Color, val accent: Color, val light: Color)
+
+private val CoverPalettes = listOf(
+    CoverPalette(Color(0xFF243A42), Color(0xFFB7D0C1), Color(0xFFF3E4C2)),
+    CoverPalette(Color(0xFF4A2F3B), Color(0xFFD99B83), Color(0xFFF5DCC8)),
+    CoverPalette(Color(0xFF2F3B2F), Color(0xFFB9C98C), Color(0xFFF0E8C8)),
+    CoverPalette(Color(0xFF3B3553), Color(0xFFAAB3E4), Color(0xFFF0E9D9)),
+    CoverPalette(Color(0xFF8A4E32), Color(0xFFE6B27F), Color(0xFFFFE2B8))
+)
+
+/** Stable artwork identity: refreshing a manifest never changes a book's cover. */
+internal fun coverPalette(bookId: String): CoverPalette =
+    CoverPalettes[(bookId.hashCode() and Int.MAX_VALUE) % CoverPalettes.size]
+
 @Composable
 fun BookCover(book: Book, modifier: Modifier = Modifier) {
-    // Online books do not carry a remote image in the manifest.  Give each
-    // title a stable editorial cover instead of showing the same placeholder
-    // art for every book.  The palette is derived from the stable book id, so
-    // it does not change when the manifest is refreshed or the app restarts.
-    val style = remember(book.id) { (book.id.hashCode() and Int.MAX_VALUE) % 5 }
-    val palettes = listOf(
-        Triple(Color(0xFF243A42), Color(0xFFB7D0C1), Color(0xFFF3E4C2)),
-        Triple(Color(0xFF4A2F3B), Color(0xFFD99B83), Color(0xFFF5DCC8)),
-        Triple(Color(0xFF2F3B2F), Color(0xFFB9C98C), Color(0xFFF0E8C8)),
-        Triple(Color(0xFF3B3553), Color(0xFFAAB3E4), Color(0xFFF0E9D9)),
-        Triple(Color(0xFF8A4E32), Color(0xFFE6B27F), Color(0xFFFFE2B8))
-    )
-    val (base, accent, light) = palettes[style]
-    BoxWithConstraints(modifier.clip(RoundedCornerShape(3.dp)).background(base)) {
+    val style = remember(book.id) { (book.id.hashCode() and Int.MAX_VALUE) % CoverPalettes.size }
+    val (base, accent, light) = remember(book.id) { coverPalette(book.id) }
+    val shape = RoundedCornerShape(6.dp)
+    BoxWithConstraints(
+        modifier
+            .shadow(6.dp, shape, clip = false)
+            .clip(shape)
+            .background(base)
+            .border(.7.dp, light.copy(alpha = .16f), shape)
+    ) {
         val coverWidth = maxWidth
         Canvas(Modifier.fillMaxSize()) {
-            val w=size.width; val h=size.height
-            drawRect(Brush.verticalGradient(listOf(base.lighten(.12f),base,Color.Black.copy(.18f))),size=Size(w,h))
-            // Fine grain and a restrained geometric motif keep the cover from
-            // looking like a random generated poster at thumbnail size.
+            val w = size.width
+            val h = size.height
+            drawRect(Brush.verticalGradient(listOf(base.lighten(.12f), base, base)), size = Size(w, h))
+            drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .20f))))
             for (i in 0..10) {
-                val x=w*(i/10f)
-                drawLine(light.copy(alpha=.055f),Offset(x,0f),Offset(x+w*.16f,h),1.2f)
+                val x = w * (i / 10f)
+                drawLine(light.copy(alpha = .05f), Offset(x, 0f), Offset(x + w * .16f, h), 1.1f)
             }
             when (style % 3) {
                 0 -> {
-                    drawCircle(accent.copy(alpha=.9f),w*.16f,Offset(w*.76f,h*.39f))
-                    val mountain=Path().apply { moveTo(0f,h*.77f); lineTo(w*.34f,h*.49f); lineTo(w*.55f,h*.66f); lineTo(w*.74f,h*.43f); lineTo(w,h*.75f); lineTo(w,h); lineTo(0f,h); close() }
-                    drawPath(mountain,Color.Black.copy(alpha=.24f))
-                    drawLine(light.copy(alpha=.7f),Offset(w*.12f,h*.82f),Offset(w*.88f,h*.82f),1.5f)
+                    drawCircle(accent.copy(alpha = .88f), w * .16f, Offset(w * .76f, h * .39f))
+                    val mountain = Path().apply {
+                        moveTo(0f, h * .77f); lineTo(w * .34f, h * .49f)
+                        lineTo(w * .55f, h * .66f); lineTo(w * .74f, h * .43f)
+                        lineTo(w, h * .75f); lineTo(w, h); lineTo(0f, h); close()
+                    }
+                    drawPath(mountain, Color.Black.copy(alpha = .24f))
+                    drawLine(light.copy(alpha = .55f), Offset(w * .12f, h * .82f), Offset(w * .88f, h * .82f), 1.4f)
                 }
                 1 -> {
-                    drawCircle(accent.copy(alpha=.85f),w*.27f,Offset(w*.78f,h*.67f))
-                    drawArc(light.copy(alpha=.65f),190f,145f,false,Offset(w*.05f,h*.31f),Size(w*.9f,h*.55f),style=Stroke(1.5f))
-                    drawArc(light.copy(alpha=.28f),190f,145f,false,Offset(w*.14f,h*.39f),Size(w*.72f,h*.42f),style=Stroke(1f))
+                    drawCircle(accent.copy(alpha = .82f), w * .27f, Offset(w * .78f, h * .67f))
+                    drawArc(light.copy(alpha = .58f), 190f, 145f, false, Offset(w * .05f, h * .31f), Size(w * .9f, h * .55f), style = Stroke(1.5f))
+                    drawArc(light.copy(alpha = .24f), 190f, 145f, false, Offset(w * .14f, h * .39f), Size(w * .72f, h * .42f), style = Stroke(1f))
                 }
                 else -> {
                     for (i in 0..3) {
-                        val p=Path().apply { moveTo(0f,h*(.78f-i*.08f)); cubicTo(w*.22f,h*(.57f-i*.08f),w*.63f,h*(.93f-i*.08f),w,h*(.66f-i*.08f)); lineTo(w,h); lineTo(0f,h); close() }
-                        drawPath(p,accent.copy(alpha=.12f+i*.035f))
+                        val p = Path().apply {
+                            moveTo(0f, h * (.78f - i * .08f))
+                            cubicTo(w * .22f, h * (.57f - i * .08f), w * .63f, h * (.93f - i * .08f), w, h * (.66f - i * .08f))
+                            lineTo(w, h); lineTo(0f, h); close()
+                        }
+                        drawPath(p, accent.copy(alpha = .12f + i * .035f))
                     }
-                    drawOval(light.copy(alpha=.75f),Offset(w*.48f,h*.31f),Size(w*.35f,h*.08f))
+                    drawOval(light.copy(alpha = .68f), Offset(w * .48f, h * .31f), Size(w * .35f, h * .08f))
                 }
             }
-            drawRect(light.copy(alpha=.65f),topLeft=Offset(w*.12f,h*.14f),size=Size(w*.76f,1.2f))
-            drawRect(light.copy(alpha=.28f),topLeft=Offset(w*.12f,h*.86f),size=Size(w*.76f,1f))
+            // A dark hinge and a fine highlight make the left edge read as a
+            // physical book spine even at shelf-thumbnail size.
+            drawRect(
+                Brush.horizontalGradient(listOf(Color.Black.copy(alpha = .24f), Color.Black.copy(alpha = .06f), Color.Transparent)),
+                size = Size(w * .085f, h)
+            )
+            drawLine(light.copy(alpha = .24f), Offset(w * .055f, 0f), Offset(w * .055f, h), 1f)
+            drawLine(Color.Black.copy(alpha = .16f), Offset(w * .071f, 0f), Offset(w * .071f, h), 1f)
+            drawRect(light.copy(alpha = .45f), topLeft = Offset(w * .13f, h * .12f), size = Size(w * .74f, 1f))
         }
-        Column(Modifier.fillMaxSize().padding(horizontal=coverWidth*.16f,vertical=coverWidth*.2f)) {
-            Text("山页 · 在线书库",fontSize=(coverWidth.value*.052f).sp,letterSpacing=1.2.sp,color=light.copy(.72f))
+        Column(Modifier.fillMaxSize().padding(horizontal = coverWidth * .16f, vertical = coverWidth * .15f)) {
+            Spacer(Modifier.weight(.24f))
+            Box(Modifier.width(coverWidth * .18f).height(2.dp).background(accent))
+            Spacer(Modifier.height(coverWidth * .09f))
+            val titleScale = when {
+                book.title.length > 14 -> .105f
+                book.title.length > 8 -> .125f
+                else -> .17f
+            }
+            Text(
+                book.title,
+                fontFamily = Serif,
+                fontWeight = FontWeight.Medium,
+                fontSize = (coverWidth.value * titleScale).sp,
+                lineHeight = (coverWidth.value * titleScale * 1.42f).sp,
+                letterSpacing = (coverWidth.value * .009f).sp,
+                color = light,
+                maxLines = 3,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(coverWidth * .06f))
+            Text(
+                book.author.ifBlank { "未知作者" },
+                fontSize = (coverWidth.value * .057f).sp,
+                letterSpacing = .5.sp,
+                color = light.copy(alpha = .78f),
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
             Spacer(Modifier.weight(1f))
-            Text(book.title, fontFamily=Serif,fontWeight=FontWeight.Medium,
-                fontSize=(coverWidth.value*if(book.title.length>8) .13f else .18f).sp,
-                lineHeight=(coverWidth.value*.22f).sp,letterSpacing=(coverWidth.value*.018f).sp,
-                color=light,maxLines=3,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            Spacer(Modifier.height(coverWidth*.055f))
-            Text(book.author.ifBlank { "未知作者" },fontSize=(coverWidth.value*.058f).sp,letterSpacing=.6.sp,color=light.copy(.8f),maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            Spacer(Modifier.weight(.55f))
-            Row(verticalAlignment=Alignment.CenterVertically) {
-                Box(Modifier.width(coverWidth*.2f).height(2.dp).background(accent))
-                Text(" FICTION",Modifier.padding(start=5.dp),fontSize=(coverWidth.value*.043f).sp,letterSpacing=1.sp,color=light.copy(.65f))
+            if (coverWidth >= 120.dp && book.genre.isNotBlank()) {
+                Text(
+                    book.genre,
+                    fontSize = (coverWidth.value * .045f).sp,
+                    letterSpacing = 1.sp,
+                    color = light.copy(alpha = .58f),
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                )
             }
         }
     }

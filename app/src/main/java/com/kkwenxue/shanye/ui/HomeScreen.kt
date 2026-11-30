@@ -13,12 +13,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,14 +69,27 @@ fun HomeScreen(store: ReaderStore, onOpen: (Book) -> Unit, onBookmark: (Bookmark
                 else -> Profile(store,onBookmark)
             }
         }
-        Column(Modifier.background(Paper).navigationBarsPadding()) {
-            HorizontalDivider(color=Rule,thickness=.7.dp)
-            Row(Modifier.fillMaxWidth().height(68.dp),verticalAlignment=Alignment.CenterVertically) {
-                listOf("书房" to "home","书架" to "book","我的" to "user","听书" to "audio").forEachIndexed { index,(label,icon) ->
-                    Column(Modifier.weight(1f).fillMaxHeight().clickable { if(index==3) onAudio() else tab=index }.padding(top=11.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                        Glyph(icon,if(tab==index) Accent else Muted,size=22.dp)
-                        Spacer(Modifier.height(5.dp))
-                        Text(label,fontSize=11.sp,letterSpacing=1.sp,color=if(tab==index) Accent else Muted,fontWeight=if(tab==index) FontWeight.Medium else FontWeight.Normal)
+        Column(Modifier.background(SurfaceWarm).navigationBarsPadding()) {
+            HorizontalDivider(color = Hairline, thickness = .7.dp)
+            Row(Modifier.fillMaxWidth().height(72.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf("书房" to "home", "书架" to "book", "我的" to "user", "听书" to "audio").forEachIndexed { index, (label, icon) ->
+                    val selected = tab == index && index < 3
+                    val tint = if (selected) Accent else Muted
+                    Column(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .clickable { if (index == 3) onAudio() else tab = index }
+                            .padding(top = 8.dp, bottom = 7.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(
+                            Modifier.width(46.dp).height(31.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (selected) Accent.copy(alpha = .10f) else Color.Transparent),
+                            contentAlignment = Alignment.Center
+                        ) { Glyph(icon, tint, size = 21.dp) }
+                        Spacer(Modifier.height(3.dp))
+                        Text(label, fontSize = 11.sp, letterSpacing = .8.sp, color = tint,
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal)
                     }
                 }
             }
@@ -85,53 +100,103 @@ fun HomeScreen(store: ReaderStore, onOpen: (Book) -> Unit, onBookmark: (Bookmark
 }
 
 @Composable
-private fun Discover(store: ReaderStore, onOpen: (Book)->Unit, onAll: ()->Unit, onSearch: ()->Unit) {
-    val featured = Library.books.firstOrNull{it.id==store.lastBook} ?: Library.books.firstOrNull()
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom=20.dp)) {
-        Row(Modifier.fillMaxWidth().padding(start=24.dp,end=16.dp,top=16.dp),verticalAlignment=Alignment.CenterVertically) {
-            Glyph("mountain",Accent,size=25.dp)
-            Text("山页",Modifier.padding(start=9.dp),fontFamily=Serif,fontSize=23.sp,letterSpacing=3.sp,fontWeight=FontWeight.SemiBold,color=Ink)
+private fun Discover(store: ReaderStore, onOpen: (Book) -> Unit, onAll: () -> Unit, onSearch: () -> Unit) {
+    val featured = Library.books.firstOrNull { it.id == store.lastBook } ?: Library.books.firstOrNull()
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 30.dp)) {
+        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(40.dp).clip(RoundedCornerShape(13.dp)).background(SurfaceMuted), contentAlignment = Alignment.Center) {
+                Glyph("mountain", Accent, size = 24.dp)
+            }
+            Column(Modifier.padding(start = 11.dp)) {
+                Text("山页", fontFamily = Serif, fontSize = 23.sp, letterSpacing = 3.sp,
+                    fontWeight = FontWeight.SemiBold, color = Ink)
+                Text("SHAN YE", fontSize = 8.sp, letterSpacing = 2.sp, color = Muted)
+            }
             Spacer(Modifier.weight(1f))
-            Text(LocalDate.now().format(DateTimeFormatter.ofPattern("MM.dd")),fontSize=11.sp,color=Muted,letterSpacing=1.sp)
-            Spacer(Modifier.width(8.dp))
-            IconAction("search","搜索在线书库",onClick=onSearch)
+            Text(
+                LocalDate.now().format(DateTimeFormatter.ofPattern("MM.dd")),
+                Modifier.clip(RoundedCornerShape(12.dp)).background(SurfaceMuted).padding(horizontal = 11.dp, vertical = 7.dp),
+                fontSize = 10.sp, color = Muted, letterSpacing = 1.sp
+            )
+            IconAction("search", "搜索在线书库", onClick = onSearch)
         }
-        Spacer(Modifier.height(28.dp))
-        Text("把时间，留给好故事。",Modifier.padding(horizontal=24.dp),fontFamily=Serif,fontWeight=FontWeight.Medium,fontSize=25.sp,color=Ink,letterSpacing=.7.sp)
-        Text("从在线书库选择一本书，目录会立即出现在书架。",Modifier.padding(start=24.dp,top=9.dp,end=24.dp),fontSize=12.sp,color=Muted,letterSpacing=.4.sp)
+        Spacer(Modifier.height(30.dp))
+        Text("把时间，留给好故事。", Modifier.padding(horizontal = 24.dp), fontFamily = Serif,
+            fontWeight = FontWeight.Medium, fontSize = 28.sp, lineHeight = 38.sp, color = Ink, letterSpacing = .7.sp)
+        Text("一页一世界，在纸上慢慢抵达。", Modifier.padding(start = 24.dp, top = 10.dp, end = 24.dp),
+            fontSize = 13.sp, lineHeight = 21.sp, color = Muted, letterSpacing = .4.sp)
         if (featured == null) {
-            Column(Modifier.fillMaxWidth().padding(horizontal=24.dp,vertical=54.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-                Glyph("book",Muted,size=42.dp)
-                Text("书架还是空的",Modifier.padding(top=18.dp),fontFamily=Serif,fontSize=20.sp,color=Ink)
-                Text("先搜索在线书库，导入目录后即可开始阅读。",Modifier.padding(top=8.dp),fontSize=12.sp,color=Muted)
-                Button(onClick=onSearch,Modifier.padding(top=22.dp)) { Text("搜索在线书库") }
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp)
+                    .shadow(3.dp, RoundedCornerShape(20.dp), clip = false)
+                    .clip(RoundedCornerShape(20.dp)).background(SurfaceWarm)
+                    .border(1.dp, Hairline, RoundedCornerShape(20.dp)).padding(vertical = 38.dp, horizontal = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(Modifier.size(58.dp).background(SurfaceMuted, CircleShape), contentAlignment = Alignment.Center) {
+                    Glyph("book", Accent, size = 30.dp)
+                }
+                Text("书架还是空的", Modifier.padding(top = 20.dp), fontFamily = Serif, fontSize = 21.sp, color = Ink)
+                Text("从在线书库带一本好书回来，\n目录会立即出现在这里。", Modifier.padding(top = 10.dp),
+                    fontSize = 12.sp, lineHeight = 20.sp, color = Muted, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                Button(onClick = onSearch, Modifier.padding(top = 24.dp), shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = SurfaceWarm)) {
+                    Text("去找一本书", Modifier.padding(horizontal = 10.dp, vertical = 2.dp), fontSize = 13.sp)
+                }
             }
             return@Column
         }
-        Row(Modifier.padding(horizontal=24.dp,vertical=24.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Color(0xFFE9EBE3)).clickable { onOpen(featured) }.padding(18.dp),verticalAlignment=Alignment.CenterVertically) {
-            BookCover(featured,Modifier.width(100.dp).height(150.dp))
-            Column(Modifier.weight(1f).padding(start=18.dp)) {
-                Text("继续阅读",fontSize=9.sp,color=Color(0xFF72806C),letterSpacing=1.1.sp,fontWeight=FontWeight.Medium)
-                Spacer(Modifier.height(8.dp))
-                Text(featured.title,fontFamily=Serif,fontSize=21.sp,color=Ink,fontWeight=FontWeight.SemiBold)
-                Text(featured.author+" 著",Modifier.padding(top=6.dp),fontSize=11.sp,color=Color(0xFF7A8275))
-                val pos=store.resumePosition(featured)
-                Text("第${pos.chapter+1}章 · "+featured.chapters[pos.chapter].title,Modifier.padding(top=12.dp),fontSize=10.sp,color=Color(0xFF7A8275),maxLines=1)
-                Spacer(Modifier.height(7.dp))
-                LinearProgressIndicator(progress={store.progress(featured)},modifier=Modifier.fillMaxWidth().height(2.dp),color=Accent,trackColor=Color(0xFFD5D9CD),drawStopIndicator={})
+        val position = store.resumePosition(featured)
+        val progress = store.progress(featured)
+        Row(
+            Modifier.padding(horizontal = 24.dp, vertical = 28.dp).fillMaxWidth()
+                .shadow(4.dp, RoundedCornerShape(20.dp), clip = false)
+                .clip(RoundedCornerShape(20.dp)).background(SurfaceWarm)
+                .border(1.dp, Hairline, RoundedCornerShape(20.dp))
+                .clickable { onOpen(featured) }.padding(20.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            BookCover(featured, Modifier.width(104.dp).height(154.dp))
+            Column(Modifier.weight(1f).padding(start = 19.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("继续阅读", fontSize = 10.sp, color = Accent, letterSpacing = 1.2.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.weight(1f))
+                    Glyph("arrow", Accent.copy(alpha = .72f), size = 17.dp)
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(featured.title, fontFamily = Serif, fontSize = 21.sp, lineHeight = 29.sp,
+                    color = Ink, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(featured.author.ifBlank { "未知作者" } + " 著", Modifier.padding(top = 6.dp),
+                    fontSize = 11.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text("第${position.chapter + 1}章 · " + featured.chapters[position.chapter].title,
+                    Modifier.padding(top = 14.dp), fontSize = 10.sp, lineHeight = 16.sp,
+                    color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(9.dp))
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(3.dp),
+                    color = Accent, trackColor = SurfaceMuted, drawStopIndicator = {})
+                Text(if (progress == 0f) "从第一页开始" else "已读 ${(progress * 100).toInt()}%",
+                    Modifier.padding(top = 7.dp), fontSize = 9.sp, color = Accent)
             }
         }
-        Row(Modifier.padding(start=24.dp,end=19.dp).fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-            Text("我的书架",fontSize=19.sp,fontFamily=Serif,fontWeight=FontWeight.SemiBold,color=Ink)
+        Row(Modifier.padding(start = 24.dp, end = 16.dp, bottom = 5.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                Text("我的书架", fontSize = 20.sp, fontFamily = Serif, fontWeight = FontWeight.SemiBold, color = Ink)
+                Text("${Library.books.size} 本藏书", Modifier.padding(top = 4.dp), fontSize = 10.sp, color = Muted)
+            }
             Spacer(Modifier.weight(1f))
-            TextButton(onClick=onAll) { Text("查看全部") }
+            TextButton(onClick = onAll) {
+                Text("查看全部", color = Accent, fontSize = 12.sp)
+                Glyph("next", Accent, Modifier.padding(start = 3.dp), size = 13.dp)
+            }
         }
-        LazyRow(contentPadding=PaddingValues(horizontal=24.dp),horizontalArrangement=Arrangement.spacedBy(18.dp)) {
-            items(Library.books,key={it.id}) { book ->
-                Column(Modifier.width(105.dp).clickable { onOpen(book) }) {
-                    BookCover(book,Modifier.fillMaxWidth().height(146.dp))
-                    Text(book.title,Modifier.padding(top=11.dp),fontSize=12.sp,color=Ink,fontWeight=FontWeight.Medium,maxLines=1)
-                    Text(book.author+" · "+book.genre,Modifier.padding(top=4.dp),fontSize=10.sp,color=Muted)
+        LazyRow(contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+            items(Library.books, key = { it.id }) { book ->
+                Column(Modifier.width(110.dp).clickable { onOpen(book) }) {
+                    BookCover(book, Modifier.fillMaxWidth().height(162.dp))
+                    Text(book.title, Modifier.padding(top = 12.dp), fontSize = 13.sp, color = Ink,
+                        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(book.author.ifBlank { "未知作者" } + " · " + book.genre, Modifier.padding(top = 5.dp),
+                        fontSize = 10.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -167,87 +232,184 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
         remoteLoading = false
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(start=24.dp,end=14.dp,top=22.dp),verticalAlignment=Alignment.CenterVertically) {
-            Text("我的书架",fontFamily=Serif,fontSize=28.sp,color=Ink,fontWeight=FontWeight.Medium)
-            Spacer(Modifier.weight(1f))
-            IconAction("refresh", "检查在线更新", onClick=onSync)
-            IconAction(if(searching) "close" else "search","搜索书架",onClick=onSearch)
+        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 10.dp, top = 22.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("我的书架", fontFamily = Serif, fontSize = 29.sp, color = Ink, fontWeight = FontWeight.Medium)
+                Text("${Library.books.size} 本藏书 · 随时离线阅读", Modifier.padding(top = 5.dp), fontSize = 11.sp, color = Muted)
+            }
+            IconAction("refresh", "检查在线更新", onClick = onSync)
+            IconAction(if (searching) "close" else "search", "搜索书架", onClick = onSearch)
+            IconAction("more", "书架更新设置", onClick = { showSyncSettings = true })
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal=24.dp), verticalAlignment=Alignment.CenterVertically) {
-            Text("${Library.books.size} 本书 · 书籍来自在线书库",Modifier.weight(1f),fontSize=12.sp,color=Muted)
-            TextButton(onClick={ showSyncSettings = true }) { Text("更新设置") }
-        }
-        if(searching) {
-            OutlinedTextField(query,onQuery,Modifier.fillMaxWidth().padding(start=24.dp,end=24.dp,bottom=18.dp),placeholder={Text("搜索书名、作者或类型",fontSize=13.sp)},singleLine=true,shape=RoundedCornerShape(12.dp),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),colors=OutlinedTextFieldDefaults.colors(focusedBorderColor=Accent,unfocusedBorderColor=Rule))
-            Row(Modifier.padding(horizontal=24.dp).fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        if (searching) {
+            OutlinedTextField(
+                query,
+                onQuery,
+                Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 12.dp),
+                placeholder = { Text("搜索书名、作者或类型", fontSize = 13.sp, color = Muted) },
+                leadingIcon = { Glyph("search", Muted, size = 19.dp) },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = SurfaceMuted,
+                    unfocusedContainerColor = SurfaceMuted,
+                    focusedBorderColor = Accent.copy(alpha = .35f),
+                    unfocusedBorderColor = Color.Transparent,
+                    cursorColor = Accent
+                )
+            )
+            Row(
+                Modifier.padding(horizontal = 24.dp, vertical = 2.dp).fillMaxWidth()
+                    .clip(RoundedCornerShape(13.dp)).background(SurfaceMuted).padding(4.dp)
+            ) {
                 listOf("本地" to false, "全网" to true).forEach { (label, value) ->
-                    Text(label, Modifier.clip(RoundedCornerShape(8.dp)).background(if (network == value) Ink else Color.Transparent)
-                        .clickable { network = value }.padding(horizontal = 18.dp, vertical = 8.dp),
-                        color = if (network == value) Paper else Muted, fontSize = 12.sp)
+                    val selected = network == value
+                    Box(
+                        Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) SurfaceWarm else Color.Transparent)
+                            .clickable { network = value },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = if (selected) Accent else Muted, fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal)
+                    }
                 }
             }
+            Spacer(Modifier.height(10.dp))
         }
         if (searching && network) {
             when {
-                remoteLoading -> Row(Modifier.fillMaxWidth().padding(32.dp), horizontalArrangement=Arrangement.Center) { CircularProgressIndicator(Modifier.size(22.dp), color=Accent, strokeWidth=2.dp) }
-                remoteError != null -> Text(remoteError ?: "网络搜索失败", Modifier.padding(24.dp), color=Color(0xFFAA5544), fontSize=13.sp)
-                query.isNotBlank() && remoteResults.isEmpty() -> Text("全网没有找到匹配的书。", Modifier.padding(24.dp), color=Muted, fontSize=13.sp)
-                else -> LazyColumn(contentPadding=PaddingValues(start=24.dp,end=24.dp,bottom=24.dp), verticalArrangement=Arrangement.spacedBy(18.dp)) {
-                    items(remoteResults, key={it.id}) { item ->
-                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xFFEEEBE3)).clickable { selectedRemote = item }.padding(18.dp)) {
-                            Row(verticalAlignment=Alignment.CenterVertically) {
-                                Text(item.title, fontFamily=Serif, fontSize=19.sp, color=Ink, fontWeight=FontWeight.Medium)
-                                Spacer(Modifier.weight(1f)); Text(item.status, fontSize=10.sp, color=Accent)
+                remoteLoading -> Row(Modifier.fillMaxWidth().padding(42.dp), horizontalArrangement = Arrangement.Center) {
+                    CircularProgressIndicator(Modifier.size(22.dp), color = Accent, strokeWidth = 2.dp)
+                }
+                remoteError != null -> Text(remoteError ?: "网络搜索失败", Modifier.padding(24.dp), color = Danger, fontSize = 13.sp)
+                query.isBlank() -> Column(Modifier.fillMaxWidth().padding(42.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Glyph("search", Muted, size = 28.dp)
+                    Text("输入书名或作者，发现下一本好书。", Modifier.padding(top = 14.dp),
+                        color = Muted, fontSize = 12.sp, lineHeight = 20.sp)
+                }
+                query.isNotBlank() && remoteResults.isEmpty() -> Text("全网没有找到匹配的书，换个关键词试试。",
+                    Modifier.padding(32.dp), color = Muted, fontSize = 13.sp, lineHeight = 21.sp)
+                else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    items(remoteResults, key = { it.id }) { item ->
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(17.dp)).background(SurfaceWarm)
+                                .border(1.dp, Hairline, RoundedCornerShape(17.dp))
+                                .clickable { selectedRemote = item }.padding(18.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(item.title, Modifier.weight(1f), fontFamily = Serif, fontSize = 19.sp,
+                                    color = Ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(item.status, Modifier.padding(start = 10.dp).clip(RoundedCornerShape(8.dp))
+                                    .background(Accent.copy(alpha = .08f)).padding(horizontal = 8.dp, vertical = 4.dp),
+                                    fontSize = 9.sp, color = Accent)
                             }
-                            Text("${item.author} · ${item.category}", Modifier.padding(top=7.dp), fontSize=11.sp, color=Muted)
-                            Text("${item.wordsLabel} · 更新 ${item.lastUpdate.ifBlank { "未知" }}", Modifier.padding(top=7.dp), fontSize=10.sp, color=Muted)
-                            Text(item.latestChapter.ifBlank { "暂无最新章节" }, Modifier.padding(top=7.dp), fontSize=11.sp, color=Ink, maxLines=1)
+                            Text("${item.author} · ${item.category}", Modifier.padding(top = 8.dp), fontSize = 11.sp, color = Muted)
+                            Text("${item.wordsLabel} · 更新 ${item.lastUpdate.ifBlank { "未知" }}",
+                                Modifier.padding(top = 8.dp), fontSize = 10.sp, color = Muted)
+                            Text(item.latestChapter.ifBlank { "暂无最新章节" }, Modifier.padding(top = 9.dp),
+                                fontSize = 11.sp, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
         } else {
-        val books=Library.books.filter { !searching || query.isBlank() || it.title.contains(query) || it.author.contains(query) || it.genre.contains(query) }
-        LazyColumn(contentPadding=PaddingValues(start=24.dp,end=24.dp,bottom=24.dp),verticalArrangement=Arrangement.spacedBy(22.dp)) {
-            if(books.isEmpty()) item { Text("没有找到这本书，换个词试试。",Modifier.padding(vertical=32.dp),color=Muted,fontSize=14.sp) }
-            items(books,key={it.id}) { book ->
-                Column {
-                Row(Modifier.fillMaxWidth().clickable {onOpen(book)},verticalAlignment=Alignment.CenterVertically) {
-                    BookCover(book,Modifier.width(80.dp).height(118.dp))
-                    Column(Modifier.weight(1f).padding(start=20.dp)) {
-                        Row(verticalAlignment=Alignment.CenterVertically) {
-                            Text(book.title,fontFamily=Serif,fontSize=20.sp,color=Ink,fontWeight=FontWeight.Medium)
-                            Spacer(Modifier.weight(1f)); Glyph("next",Muted,size=16.dp)
-                        }
-                        Text(book.author+" · "+book.genre,Modifier.padding(top=8.dp),fontSize=11.sp,color=Muted)
-                        Text(book.subtitle,Modifier.padding(top=12.dp),fontSize=11.sp,color=Muted,maxLines=1)
-                        Row(Modifier.padding(top=15.dp),verticalAlignment=Alignment.CenterVertically) {
-                            Box(Modifier.size(4.dp).background(Color(0xFF8B9C7D),CircleShape))
-                            Text(if (book.catalogBookId != null) "已关联在线书库" else "已离线",
-                                Modifier.padding(start=5.dp),fontSize=9.sp,color=Color(0xFF819175))
-                            Spacer(Modifier.weight(1f))
-                            Text(if(store.progress(book)==0f) "未开始" else "已读 ${(store.progress(book)*100).toInt()}%",fontSize=10.sp,color=Accent)
+            val books = Library.books.filter {
+                !searching || query.isBlank() || it.title.contains(query) || it.author.contains(query) || it.genre.contains(query)
+            }
+            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 26.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                if (books.isEmpty()) item {
+                    Column(
+                        Modifier.fillMaxWidth().padding(vertical = 32.dp)
+                            .clip(RoundedCornerShape(18.dp)).background(SurfaceWarm)
+                            .border(1.dp, Hairline, RoundedCornerShape(18.dp)).padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Glyph("book", Muted, size = 32.dp)
+                        Text(if (Library.books.isEmpty()) "书架还是空的" else "没有找到这本书",
+                            Modifier.padding(top = 15.dp), fontFamily = Serif, fontSize = 18.sp, color = Ink)
+                        Text(if (Library.books.isEmpty()) "从在线书库导入一本喜欢的书。" else "换个关键词，或去全网书库找找。",
+                            Modifier.padding(top = 8.dp), color = Muted, fontSize = 12.sp)
+                        TextButton(onClick = { if (!searching) onSearch(); network = true }) {
+                            Text("在全网找书", color = Accent)
                         }
                     }
                 }
-                if (book.catalogBookId != null) {
-                    OnlineShelfStatus(onlineStatuses[book.id] ?: OnlineSyncStatus("idle"),
-                        onCancel={ onCancelSync(book.id) }, onRetry={ onRetrySync(book, null) },
-                        onPlan={ pendingPlan = book to it }, onRollback={ pendingRollback = book })
-                    TextButton(
-                        onClick = { sourceBook = book },
-                        modifier = Modifier.padding(start = 94.dp)
-                    ) { Text("切换来源") }
-                } else if (book.isLegacyOnlineImport) {
-                    LegacyOnlineAction(Library.books.any { it.legacyBookId == book.id }) { legacyToLink = book }
-                }
-                TextButton(
-                    onClick = { removeBook = book },
-                    modifier = Modifier.padding(start = 94.dp)
-                ) { Text("移除本地书籍", color = Color(0xFFAA5544)) }
+                items(books, key = { it.id }) { book ->
+                    var actionsOpen by remember(book.id) { mutableStateOf(false) }
+                    val progress = store.progress(book)
+                    val syncStatus = onlineStatuses[book.id] ?: OnlineSyncStatus("idle")
+                    Column(
+                        Modifier.fillMaxWidth().shadow(2.dp, RoundedCornerShape(18.dp), clip = false)
+                            .clip(RoundedCornerShape(18.dp)).background(SurfaceWarm)
+                            .border(1.dp, Hairline, RoundedCornerShape(18.dp))
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().clickable { onOpen(book) }.padding(16.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            BookCover(book, Modifier.width(78.dp).height(116.dp))
+                            Column(Modifier.weight(1f).padding(start = 16.dp, top = 2.dp)) {
+                                Text(book.title, fontFamily = Serif, fontSize = 19.sp, lineHeight = 26.sp,
+                                    color = Ink, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(book.author.ifBlank { "未知作者" } + " · " + book.genre,
+                                    Modifier.padding(top = 7.dp), fontSize = 11.sp, color = Muted,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(book.subtitle, Modifier.padding(top = 9.dp), fontSize = 10.sp,
+                                    color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(13.dp))
+                                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(2.dp),
+                                    color = Accent, trackColor = SurfaceMuted, drawStopIndicator = {})
+                                Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.size(4.dp).background(Success, CircleShape))
+                                    Text(if (book.catalogBookId != null) "在线书库" else "已离线",
+                                        Modifier.padding(start = 5.dp), fontSize = 9.sp, color = Success)
+                                    Spacer(Modifier.weight(1f))
+                                    Text(if (progress == 0f) "未开始" else "已读 ${(progress * 100).toInt()}%",
+                                        fontSize = 9.sp, color = Accent)
+                                }
+                            }
+                            Box {
+                                IconAction("more", "《${book.title}》更多操作", tint = Muted, onClick = { actionsOpen = true })
+                                DropdownMenu(
+                                    expanded = actionsOpen,
+                                    onDismissRequest = { actionsOpen = false },
+                                    modifier = Modifier.background(SurfaceWarm)
+                                ) {
+                                    if (book.catalogBookId != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("切换来源", color = Ink) },
+                                            onClick = { actionsOpen = false; sourceBook = book }
+                                        )
+                                    } else if (book.isLegacyOnlineImport && Library.books.none { it.legacyBookId == book.id }) {
+                                        DropdownMenuItem(
+                                            text = { Text("关联在线书籍", color = Ink) },
+                                            onClick = { actionsOpen = false; legacyToLink = book }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("移除本地书籍", color = Danger) },
+                                        onClick = { actionsOpen = false; removeBook = book }
+                                    )
+                                }
+                            }
+                        }
+                        if (book.catalogBookId != null && syncStatus.state != "idle") {
+                            OnlineShelfStatus(
+                                syncStatus,
+                                onCancel = { onCancelSync(book.id) },
+                                onRetry = { onRetrySync(book, null) },
+                                onPlan = { pendingPlan = book to it },
+                                onRollback = { pendingRollback = book },
+                                modifier = Modifier.padding(start = 110.dp, end = 16.dp, bottom = 14.dp)
+                            )
+                        }
+                    }
                 }
             }
-        }
         }
     }
     selectedRemote?.let { item ->
@@ -392,7 +554,7 @@ private fun LegacyLinkDialog(legacy: Book, catalog: CatalogClient, context: andr
 
 @Composable
 internal fun OnlineShelfStatus(status: OnlineSyncStatus, onCancel: () -> Unit, onRetry: () -> Unit,
-    onPlan: (OnlineUpdatePlan) -> Unit, onRollback: () -> Unit) {
+    onPlan: (OnlineUpdatePlan) -> Unit, onRollback: () -> Unit, modifier: Modifier = Modifier) {
     val label = when (status.state) {
         "checking" -> "检查中"
         "planning" -> "服务器正在准备更新"
@@ -412,8 +574,8 @@ internal fun OnlineShelfStatus(status: OnlineSyncStatus, onCancel: () -> Unit, o
         "up_to_date" -> "已是最新"
         else -> "待检查"
     }
-    Column(Modifier.fillMaxWidth().padding(start=100.dp, top=6.dp)) {
-        Text(label, fontSize=12.sp, color=if (status.state == "failed") Color(0xFFAA5544) else Accent)
+    Column(modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SurfaceMuted).padding(12.dp)) {
+        Text(label, fontSize = 11.sp, color = if (status.state == "failed") Danger else Accent)
         if (status.checkedAt > 0) {
             val date = Instant.ofEpochMilli(status.checkedAt).atZone(ZoneId.systemDefault())
                 .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
@@ -428,8 +590,8 @@ internal fun OnlineShelfStatus(status: OnlineSyncStatus, onCancel: () -> Unit, o
         status.message?.let { Text(it, fontSize=11.sp, color=Muted) }
         val plan = status.plan
         if (status.state == "downloading" && plan != null) {
-            LinearProgressIndicator(progress={ (status.downloaded.toFloat() / plan.bytes).coerceIn(0f, 1f) },
-                modifier=Modifier.fillMaxWidth().padding(top=5.dp))
+            LinearProgressIndicator(progress = { (status.downloaded.toFloat() / plan.bytes).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().padding(top = 5.dp), color = Accent, trackColor = Rule)
         }
         when (status.state) {
             "checking", "planning", "fetching", "relaying", "downloading" ->

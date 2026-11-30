@@ -187,7 +187,19 @@ class MainActivity : ComponentActivity() {
                 systemBars.setBase(systemBarsMode)
             }
             CompositionLocalProvider(LocalSystemBars provides systemBars) {
-            MaterialTheme(colorScheme = lightColorScheme(primary=Accent,background=Paper,surface=Paper,onSurface=Ink,onBackground=Ink)) {
+            MaterialTheme(colorScheme = lightColorScheme(
+                primary = Accent,
+                onPrimary = SurfaceWarm,
+                primaryContainer = SurfaceMuted,
+                onPrimaryContainer = Accent,
+                background = Paper,
+                onBackground = Ink,
+                surface = Paper,
+                onSurface = Ink,
+                surfaceVariant = SurfaceMuted,
+                onSurfaceVariant = Muted,
+                outline = Rule,
+            )) {
                 fun exitReader() { readerStart = null; readingId = null }
                 BackHandler(reading && !showAudio) { exitReader() }
                 if (readingId != null) {

@@ -1,9 +1,8 @@
 package com.kkwenxue.shanye.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -13,14 +12,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,6 +22,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 
 internal enum class AudioWorkbenchMode {
@@ -37,10 +31,10 @@ internal enum class AudioWorkbenchMode {
     SERVER
 }
 
-internal val WorkbenchWhite = Color(0xFFF7EEEA)
-internal val WorkbenchMuted = WorkbenchWhite.copy(alpha = .62f)
-internal val WorkbenchAccent = Color(0xFFFFC1AA)
-internal val WorkbenchPanel = Color(0xFF382529)
+internal val WorkbenchWhite = Color(0xFFF4F1E8)
+internal val WorkbenchMuted = WorkbenchWhite.copy(alpha = .68f)
+internal val WorkbenchAccent = Color(0xFFE2AD91)
+internal val WorkbenchPanel = NightPanel
 
 /**
  * The one navigation shell shared by imported audio, local realtime TTS and
@@ -56,7 +50,6 @@ internal fun AudioWorkbenchHeader(
     onClose: () -> Unit,
     trailing: @Composable RowScope.() -> Unit = {}
 ) {
-    var modeMenuOpen = remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 12.dp),
@@ -64,50 +57,34 @@ internal fun AudioWorkbenchHeader(
         ) {
             WorkbenchIcon("收起听书工作台", onClose)
             Column(Modifier.weight(1f).padding(start = 8.dp)) {
-                Text(title, fontSize = 16.sp, color = WorkbenchWhite, maxLines = 1)
+                Text(title, fontFamily = Serif, fontSize = 17.sp, fontWeight = FontWeight.Medium,
+                    color = WorkbenchWhite, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 subtitle?.takeIf { it.isNotBlank() }?.let {
-                    Text(it, Modifier.padding(top = 3.dp), fontSize = 10.sp, color = WorkbenchMuted, maxLines = 1)
+                    Text(it, Modifier.padding(top = 3.dp), fontSize = 10.sp, color = WorkbenchMuted,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             trailing()
         }
-        androidx.compose.foundation.layout.Box(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)
+                .clip(RoundedCornerShape(15.dp)).background(WorkbenchWhite.copy(alpha = .055f)).padding(4.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(
-                onClick = { modeMenuOpen.value = true },
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = WorkbenchWhite),
-                border = BorderStroke(1.dp, WorkbenchWhite.copy(.18f)),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 7.dp)
-            ) {
-                Text(
-                    "播放来源 · ${mode.label()}",
-                    Modifier.weight(1f),
-                    color = WorkbenchWhite,
-                    fontSize = 12.sp,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Start
-                )
-                Text("▾", color = WorkbenchMuted, fontSize = 16.sp)
-            }
-            DropdownMenu(
-                expanded = modeMenuOpen.value,
-                onDismissRequest = { modeMenuOpen.value = false },
-                modifier = Modifier.background(WorkbenchPanel)
-            ) {
-                AudioWorkbenchMode.entries.forEach { item ->
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                item.label(),
-                                color = if (item == mode) WorkbenchAccent else WorkbenchWhite
-                            )
-                        },
-                        onClick = {
-                            modeMenuOpen.value = false
-                            onModeSelected(item)
-                        }
+            AudioWorkbenchMode.entries.forEach { item ->
+                val selected = item == mode
+                Box(
+                    Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(11.dp))
+                        .background(if (selected) WorkbenchWhite.copy(alpha = .12f) else Color.Transparent)
+                        .clickable { onModeSelected(item) }
+                        .semantics { contentDescription = "播放来源：${item.label()}" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        item.label(),
+                        color = if (selected) WorkbenchAccent else WorkbenchMuted,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
                     )
                 }
             }
