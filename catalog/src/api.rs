@@ -103,7 +103,7 @@ fn db_err(e: rusqlite::Error) -> (StatusCode, String) {
 
 fn book_value(conn: &rusqlite::Connection, book: &db::BookRow) -> rusqlite::Result<Value> {
     let mut value = serde_json::to_value(book).unwrap_or(Value::Null);
-    let sources = book_source_items(conn, book.id)?;
+    let sources = book_source_items(conn, book.id, Some((&book.title, &book.author)))?;
     value["bookId"] = json!(book.id);
     value["sources"] = Value::Array(sources.clone());
     // Source choice belongs to each App installation. Catalog only returns
@@ -487,7 +487,18 @@ async fn book_sources(
     let logical_id = db::canonical_book_id(&conn, logical_id)
         .map_err(CatalogError::db)?
         .unwrap_or(logical_id);
-    let items = book_source_items(&conn, logical_id).map_err(CatalogError::db)?;
+    let book = db::get_book(&conn, logical_id)
+        .map_err(CatalogError::db)?
+        .ok_or_else(|| {
+            CatalogError::new(
+                StatusCode::NOT_FOUND,
+                "sources",
+                "book_not_found",
+                "没有这本书",
+            )
+        })?;
+    let items = book_source_items(&conn, logical_id, Some((&book.title, &book.author)))
+        .map_err(CatalogError::db)?;
     Ok(Json(json!({
         "bookId": logical_id,
         "requestedBookId": id,
@@ -631,7 +642,8 @@ async fn check_book_source(
             "sourceKey": source_key,
             "state": "not_found",
             "message": "来源暂未发现可绑定的同名书籍，请稍后重试",
-            "items": book_source_items(&conn, book.id).map_err(CatalogError::db)?
+            "items": book_source_items(&conn, book.id, Some((&book.title, &book.author)))
+                .map_err(CatalogError::db)?
         })));
     };
 
@@ -648,7 +660,8 @@ async fn check_book_source(
         "bookId": book.id,
         "sourceKey": source_key,
         "state": "confirmed",
-        "items": book_source_items(&conn, book.id).map_err(CatalogError::db)?
+        "items": book_source_items(&conn, book.id, Some((&book.title, &book.author)))
+            .map_err(CatalogError::db)?
     })))
 }
 
@@ -883,9 +896,24 @@ fn legacy_binding(
 /// A missing binding is returned as `unavailable`, which lets clients render a
 /// complete, server-defined source list and distinguish it from a source that
 /// is currently available for the book.
-fn book_source_items(conn: &rusqlite::Connection, book_id: i64) -> rusqlite::Result<Vec<Value>> {
+fn book_source_items(
+    conn: &rusqlite::Connection,
+    book_id: i64,
+    expected_metadata: Option<(&str, &str)>,
+) -> rusqlite::Result<Vec<Value>> {
     let bindings = db::book_sources(conn, book_id)?;
     let registry = db::sources(conn)?;
+    let metadata_matches = |binding: &db::BookSourceRow| {
+        expected_metadata.is_none_or(|(title, author)| {
+            let title_matches = title.is_empty()
+                || db::normalize_catalog_text(&binding.source_title)
+                    == db::normalize_catalog_text(title);
+            let author_matches = author.is_empty()
+                || db::normalize_catalog_text(&binding.source_author)
+                    == db::normalize_catalog_text(author);
+            title_matches && author_matches
+        })
+    };
     let mut by_key = bindings
         .into_iter()
         .map(|binding| (binding.source_key.clone(), binding))
@@ -893,12 +921,24 @@ fn book_source_items(conn: &rusqlite::Connection, book_id: i64) -> rusqlite::Res
     let mut items = Vec::with_capacity(registry.len() + by_key.len());
     for source in registry {
         if let Some(binding) = by_key.remove(&source.source_key) {
-            let available = binding.binding_state == "confirmed" && source.enabled;
+            let metadata_match = metadata_matches(&binding);
+            let available =
+                binding.binding_state == "confirmed" && source.enabled && metadata_match;
             let mut item = serde_json::to_value(binding).unwrap_or(Value::Null);
             item["displayName"] = json!(source.display_name);
             item["enabled"] = json!(source.enabled);
             item["priority"] = json!(source.priority);
             item["available"] = json!(available);
+            if !available
+                && expected_metadata.is_some()
+                && !metadata_match
+                && item["bindingState"] == "confirmed"
+                && item["sourceTitle"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            {
+                item["bindingState"] = json!("mismatch");
+            }
             item["sourceLastSuccessAt"] = json!(source.last_success_at);
             item["sourceLastFailureAt"] = json!(source.last_failure_at);
             item["sourceLastFailureCode"] = json!(source.last_failure_code);
@@ -1541,8 +1581,8 @@ async fn chapter_body(
     // Compatibility for old clients that did not send the source query
     // parameter. Resolve the chapter ID against the confirmed source map
     // before falling back to the legacy catalog chapter table.
-    if let Some(source_key) = db::source_key_for_chapter(&conn, id, source_id)
-        .map_err(CatalogError::db)?
+    if let Some(source_key) =
+        db::source_key_for_chapter(&conn, id, source_id).map_err(CatalogError::db)?
     {
         drop(conn);
         return source_chapter_body(&st, id, source_id, &source_key, &params, headers).await;
@@ -3226,6 +3266,16 @@ mod tests {
             let source =
                 db::ensure_book_source(&conn, 1, "suduguu", "203", "测试书", "作者", "confirmed")
                     .unwrap();
+            db::ensure_book_source(
+                &conn,
+                1,
+                "sudugu520",
+                "407",
+                "另一部书",
+                "另一位作者",
+                "confirmed",
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO source_chapters
                     (book_source_id,external_chapter_id,chapter_id,ordinal,source_title,
@@ -3276,8 +3326,8 @@ mod tests {
             .unwrap()
             .iter()
             .find(|item| item["sourceKey"] == "sudugu520")
-            .expect("book source list includes registered but unbound source");
-        assert_eq!(missing["bindingState"], "unavailable");
+            .expect("book source list includes registered source");
+        assert_eq!(missing["bindingState"], "mismatch");
         assert_eq!(missing["available"], false);
 
         let manifest = api

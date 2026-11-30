@@ -106,7 +106,14 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
             val manifest = modelPack.prepare(connection)
             val backbone = modelPack.file(manifest, manifest.files.first { it.name == "backbone-ptq.gguf" }.path)
             val decoder = modelPack.file(manifest, manifest.files.first { it.name == "zac-keep2.gguf" }.path)
-            require(LocalTtsNative.load(backbone.absolutePath, decoder.absolutePath, threads)) { "本机原生推理库或模型不可用" }
+            // Model loading can create the native ggml worker pool. Keep the
+            // calling thread in the foreground CPU group while that happens so
+            // those workers inherit the same scheduling class before the
+            // display is turned off.
+            val loaded = runForegroundSynthesis {
+                LocalTtsNative.load(backbone.absolutePath, decoder.absolutePath, threads)
+            }
+            require(loaded) { "本机原生推理库或模型不可用" }
             state.value = LocalTtsRuntimeState.Ready(manifest.voices.firstOrNull()?.name ?: "本地声线")
             manifest
         } catch (error: Exception) {

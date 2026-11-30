@@ -204,7 +204,12 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
      * `/books/{id}/sources` endpoint only accepts the canonical internal ID,
      * so resolve the old ID through the compatibility route when necessary.
      */
-    fun sources(id: Long, legacySourceKey: String? = null): CatalogSources {
+    fun sources(
+        id: Long,
+        legacySourceKey: String? = null,
+        expectedTitle: String? = null,
+        expectedAuthor: String? = null
+    ): CatalogSources {
         val value = try {
             request("/v1/catalog/books/$id/sources")
         } catch (canonicalError: Exception) {
@@ -222,17 +227,26 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         val sources = buildList {
             for (i in 0 until items.length()) {
                 val item = items.getJSONObject(i)
+                val sourceTitle = item.optString("sourceTitle")
+                val sourceAuthor = item.optString("sourceAuthor")
+                val titleMatches = expectedTitle.isNullOrBlank() ||
+                    normalizeCatalogText(sourceTitle) == normalizeCatalogText(expectedTitle)
+                val authorMatches = expectedAuthor.isNullOrBlank() ||
+                    normalizeCatalogText(sourceAuthor) == normalizeCatalogText(expectedAuthor)
+                val metadataMatches = titleMatches && authorMatches
                 add(CatalogSource(
                     item.optString("sourceKey"),
                     item.optString("externalBookId"),
-                    item.optString("sourceTitle"),
-                    item.optString("sourceAuthor"),
-                    item.optString("bindingState", "candidate"),
+                    sourceTitle,
+                    sourceAuthor,
+                    item.optString("bindingState", "candidate")
+                        .let { state -> if (!metadataMatches && state == "confirmed") "mismatch" else state },
                     item.optBoolean("isPreferred"),
                     item.optString("lastUpdateAt").takeIf { it.isNotBlank() },
                     item.optString("displayName").takeIf { it.isNotBlank() }
                         ?: item.optString("sourceKey"),
-                    item.optBoolean("available", item.optString("bindingState") == "confirmed"),
+                    item.optBoolean("available", item.optString("bindingState") == "confirmed") &&
+                        metadataMatches,
                     item.optBoolean("enabled", true)
                 ))
             }
@@ -242,6 +256,15 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
             items = sources
         )
     }
+
+    private fun normalizeCatalogText(value: String?): String =
+        value.orEmpty()
+            .replace('　', ' ')
+            .replace(Regex("[《》「」【】（）()]"), " ")
+            .trim()
+            .split(Regex("\\s+"))
+            .joinToString(" ")
+            .lowercase()
 
     /** Ask catalog to probe an unbound source and attach a verified match. */
     fun checkSource(id: Long, sourceKey: String): CatalogSources {
@@ -316,14 +339,50 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
             val page=manifest(id,cursor,500,first?.revision,sourceKey)
             if(first==null)first=page
             require(page.bookId==id && page.revision==first.revision && page.chapterCount==first.chapterCount) { "章节目录在下载时变化，请重试" }
-            require(page.chapters.all{it.chapterId>0 && it.title.isNotBlank()}) { "章节目录格式无效" }
+            require(page.chapters.all {
+                it.chapterId > 0 && it.sourceId > 0 && it.title.isNotBlank()
+            }) { "章节目录格式无效" }
             refs+=page.chapters
             require(refs.size<=100000 && refs.size<=page.chapterCount) { "目录数量超过限制" }
             cursor=page.nextCursor
             require(cursor==null || cursors.add(cursor)) { "目录分页重复" }
         } while(cursor!=null)
-        require(refs.isNotEmpty() && refs.size==first.chapterCount && refs.map{it.chapterId}.distinct().size==refs.size && refs.withIndex().all{it.index==it.value.index}) { "章节目录不完整或顺序错误" }
-        return first.copy(chapters=refs,nextCursor=null)
+        val manifest = first ?: error("章节目录为空")
+        val rawIndexes = refs.map { it.index }
+        val oneBased = rawIndexes.size == manifest.chapterCount &&
+            rawIndexes.toSet().size == manifest.chapterCount &&
+            rawIndexes.all { it in 1..manifest.chapterCount }
+        val normalized = if (oneBased) {
+            refs.map { it.copy(index = it.index - 1) }
+        } else {
+            refs
+        }
+        val ordered = normalized.sortedBy { it.index }
+        val indexes = ordered.map { it.index }
+        val expectedIndexes = 0 until manifest.chapterCount
+        val missingIndex = expectedIndexes.firstOrNull { it !in indexes }
+        val duplicateIndex = indexes.groupingBy { it }.eachCount()
+            .entries.firstOrNull { it.value > 1 }?.key
+        require(ordered.isNotEmpty() && ordered.size == manifest.chapterCount) {
+            "章节目录数量不一致：期望 ${manifest.chapterCount}，实际 ${ordered.size}"
+        }
+        require(
+            indexes.all { it in expectedIndexes } &&
+                missingIndex == null &&
+                duplicateIndex == null
+        ) {
+            when {
+                duplicateIndex != null -> "章节目录存在重复索引：$duplicateIndex"
+                missingIndex != null -> "章节目录缺少第 ${missingIndex + 1} 项"
+                else -> "章节目录索引无效"
+            }
+        }
+        val duplicateChapterId = ordered.groupingBy { it.chapterId }.eachCount()
+            .entries.firstOrNull { it.value > 1 }?.key
+        require(duplicateChapterId == null) {
+            "章节目录存在重复章节身份：$duplicateChapterId"
+        }
+        return manifest.copy(chapters=ordered,nextCursor=null)
     }
 
     fun chapter(bookId: Long, sourceId: Long, etag: String? = null, revision: String? = null, sourceKey: String? = null): CatalogChapterContent? {

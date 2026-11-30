@@ -1,0 +1,31 @@
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 8ee42eaa..00000000 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -38,6 +38,10 @@
+ #if defined(__gnu_linux__)
+ #include <syscall.h>
+ #endif
++#if defined(__ANDROID__)
++#include <sys/resource.h>
++#include <sys/syscall.h>
++#endif
+ 
+ #ifdef GGML_USE_OPENMP
+ #include <omp.h>
+@@ -2688,6 +2692,15 @@ static bool ggml_thread_apply_priority(int32_t prio) {
+     }
+ 
+     if (prio == GGML_SCHED_PRIO_NORMAL) {
++#if defined(__ANDROID__) && defined(SHANYE_ANDROID_FOREGROUND_THREADS)
++        // Android's Java Process.setThreadPriority() changes the Linux nice
++        // value of the calling thread. Native ggml workers do not call back
++        // into Java, so explicitly carry the same foreground priority into
++        // every worker created for local TTS. If the device refuses the
++        // adjustment, keep the inherited priority and continue normally.
++        const pid_t tid = (pid_t) syscall(SYS_gettid);
++        (void) setpriority(PRIO_PROCESS, tid, -2);
++#endif
+         // Keep inherited policy/priority
+         return true;
+     }

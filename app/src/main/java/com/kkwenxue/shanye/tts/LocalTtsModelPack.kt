@@ -60,6 +60,8 @@ class LocalTtsModelPack(context: Context) {
             "clone-linchuan-zonos3-v1" -> "LinChuan.codes.npy"
             "clone-nianqingshuoshuren-zonos3-v1" -> "年轻说书人.codes.npy"
             "clone-nianqingshuoshuren2-zonos3-v1" -> "年轻说书人2.codes.npy"
+            "clone-qingnianshuoshuren1-zonos3-v1" -> "青年说书人1.codes.npy"
+            "clone-qingnianshuoshuren2-zonos3-v1" -> "青年说书人2.codes.npy"
             "clone-shuoshuxiansheng-zonos3-v1" -> "说书先生.codes.npy"
             else -> return manifest
         }
@@ -338,6 +340,8 @@ class LocalTtsModelPack(context: Context) {
             lower == "story" -> "clone:story-zonos3-v1"
             lower == "年轻说书人" -> "clone:nianqingshuoshuren-zonos3-v1"
             lower == "年轻说书人2" -> "clone:nianqingshuoshuren2-zonos3-v1"
+            lower == "青年说书人1" -> "clone:qingnianshuoshuren1-zonos3-v1"
+            lower == "青年说书人2" -> "clone:qingnianshuoshuren2-zonos3-v1"
             lower == "说书先生" -> "clone:shuoshuxiansheng-zonos3-v1"
             lower.contains("shuoshuren1") -> "clone:upload-53677481cc5fa643ef6413ff"
             lower.contains("shuoshuren2") -> "clone:upload-8b3a4bdcb1e3db46b0f78b89"
@@ -347,6 +351,8 @@ class LocalTtsModelPack(context: Context) {
             lower.contains("linchuan") -> "林川"
             lower == "年轻说书人" -> "年轻说书人"
             lower == "年轻说书人2" -> "年轻说书人2"
+            lower == "青年说书人1" -> "青年说书人1"
+            lower == "青年说书人2" -> "青年说书人2"
             lower == "说书先生" -> "说书先生"
             lower.contains("shuoshuren1") -> "说书人一"
             lower.contains("shuoshuren2") -> "说书人二"
@@ -514,6 +520,8 @@ class LocalTtsModelPack(context: Context) {
             "LinChuan.codes.npy",
             "年轻说书人.codes.npy",
             "年轻说书人2.codes.npy",
+            "青年说书人1.codes.npy",
+            "青年说书人2.codes.npy",
             "说书先生.codes.npy",
         )
         private const val REMOTE_BASE = "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main/gguf/"

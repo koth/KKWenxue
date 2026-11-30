@@ -14,6 +14,13 @@ val localTtsVoiceAssets = listOf(
     Triple("年轻说书人2", "年轻说书人2.mp3", "年轻说书人2.txt") to "年轻说书人2.codes.npy",
     Triple("说书先生", "说书先生.mp3", "说书先生.txt") to "说书先生.codes.npy"
 )
+// Android local synthesis only consumes the encoded code files. Keep the source
+// MP3/TXT files in sounds for regeneration and reference metadata, but package
+// only the .codes.npy payload for these two presets.
+val localTtsVoiceCodeAssets = listOf(
+    "青年说书人1.codes.npy",
+    "青年说书人2.codes.npy"
+)
 
 android {
     namespace = "com.kkwenxue.shanye"
@@ -23,8 +30,8 @@ android {
         applicationId = "com.kkwenxue.shanye"
         minSdk = 26
         targetSdk = 35
-        versionCode = 53
-        versionName = "0.9.33"
+        versionCode = 55
+        versionName = "0.9.35"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -52,6 +59,9 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
         inputs.file(rootProject.file("sounds/${reference.third}"))
         inputs.file(rootProject.file("sounds/$codes"))
     }
+    localTtsVoiceCodeAssets.forEach { codes ->
+        inputs.file(rootProject.file("sounds/$codes"))
+    }
     doLast {
         localTtsVoiceAssets.forEach { (reference, codes) ->
             val audio = rootProject.file("sounds/${reference.second}")
@@ -65,7 +75,13 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
                 "缺少${reference.first}预编码声线：${encoded.absolutePath}"
             }
         }
-        logger.lifecycle("已绑定本地声线：林川、年轻说书人、年轻说书人2、说书先生")
+        localTtsVoiceCodeAssets.forEach { codes ->
+            val encoded = rootProject.file("sounds/$codes")
+            require(encoded.isFile && encoded.length() > 0) {
+                "缺少预编码声线：${encoded.absolutePath}"
+            }
+        }
+        logger.lifecycle("已绑定本地声线：林川、年轻说书人、年轻说书人2、青年说书人1、青年说书人2、说书先生")
     }
 }
 
@@ -78,9 +94,11 @@ val syncEmbeddedLocalTtsAssets = tasks.register<Sync>("syncEmbeddedLocalTtsAsset
         // Keep the checked-in manifest as the single asset entry point. The
         // release voice directory may also contain a server manifest, which
         // would collide with app/src/main/assets/voices/voices.json.
-        include(localTtsVoiceAssets.flatMap { (reference, codes) ->
-            listOf(reference.second, reference.third, codes)
-        })
+        include(
+            localTtsVoiceAssets.flatMap { (reference, codes) ->
+                listOf(reference.second, reference.third, codes)
+            } + localTtsVoiceCodeAssets
+        )
         into("voices")
     }
     into(localTtsAssets)

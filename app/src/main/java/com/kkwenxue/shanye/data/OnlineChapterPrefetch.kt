@@ -29,13 +29,36 @@ internal class ChapterQueue(context: Context) : SQLiteOpenHelper(context, "onlin
         db.beginTransaction()
         try {
             db.execSQL("INSERT OR IGNORE INTO jobs(id,book_id,scope,state,updated_at) VALUES(?,?,?,'running',?)", arrayOf<Any>(id,book.id,scope,System.currentTimeMillis()))
-            if (scope == "adjacent") db.delete("items", "job_id=?", arrayOf(id))
+            if (scope == "adjacent") {
+                // Adjacent requests are refreshed as the reader advances. Do
+                // not wipe completed rows (or the whole job) on every page
+                // turn; only discard queued chapters that are no longer near
+                // the current chapter.
+                val keep = indices.distinct()
+                    .filter { it in book.chapters.indices }
+                    .map { book.chapters[it].id }
+                if (keep.isEmpty()) {
+                    db.delete("items", "job_id=? AND state IN ('queued','failed')", arrayOf(id))
+                } else {
+                    val placeholders = keep.joinToString(",") { "?" }
+                    db.delete(
+                        "items",
+                        "job_id=? AND state IN ('queued','failed') AND chapter_id NOT IN ($placeholders)",
+                        arrayOf(id, *keep.toTypedArray())
+                    )
+                }
+            }
             db.execSQL("UPDATE jobs SET state='running',updated_at=? WHERE id=?", arrayOf<Any>(System.currentTimeMillis(),id))
             val priority = when(scope) { "adjacent" -> 70; "range" -> 30; else -> 10 }
             indices.distinct().filter { it in book.chapters.indices }.forEachIndexed { order, index ->
+                val itemPriority = if(scope=="adjacent" && order==2)40 else priority
                 db.insertWithOnConflict("items", null, ContentValues().apply {
-                    put("job_id",id); put("chapter_id",book.chapters[index].id); put("priority",if(scope=="adjacent" && order==2)40 else priority); put("ordinal",order)
+                    put("job_id",id); put("chapter_id",book.chapters[index].id); put("priority",itemPriority); put("ordinal",order)
                 }, SQLiteDatabase.CONFLICT_IGNORE)
+                db.execSQL(
+                    "UPDATE items SET priority=?,ordinal=? WHERE job_id=? AND chapter_id=? AND state='queued'",
+                    arrayOf<Any>(itemPriority, order, id, book.chapters[index].id)
+                )
                 if(scope!="adjacent")db.execSQL("UPDATE items SET state='queued' WHERE job_id=? AND chapter_id=? AND state='completed'",arrayOf(id,book.chapters[index].id))
             }
             db.execSQL("UPDATE items SET state='queued',attempts=0,next_at=0,error=NULL WHERE job_id=? AND state='failed'", arrayOf(id))

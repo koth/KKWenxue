@@ -17,6 +17,7 @@ import com.kkwenxue.shanye.audio.AudioPlayback
 import com.kkwenxue.shanye.data.AudioLibrary
 import com.kkwenxue.shanye.data.LocalBookRepository
 import com.kkwenxue.shanye.data.OnlineChapterStore
+import com.kkwenxue.shanye.data.OnlineChapterPrefetchWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,7 @@ class LocalTtsSynthesisService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioLibrary: AudioLibrary? = null
     private var currentChapterTitle: String? = null
+    private var adjacentPrefetchJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var sleepAtElapsed = 0L
     private var sleepAtChapterEnd = false
@@ -203,6 +205,16 @@ class LocalTtsSynthesisService : Service() {
                 require(chapter.body.isNotBlank()) { "章节正文未加载：${chapter.title}" }
                 currentChapterTitle = chapter.title
                 updateNotification("正在合成并播放：${chapter.title}")
+                // Start the next chapter download as soon as the current
+                // chapter is available. It runs on the background network
+                // slot, so it cannot delay the current interactive load.
+                adjacentPrefetchJob?.cancel()
+                withContext(Dispatchers.IO) {
+                    OnlineChapterPrefetchWorker.enqueue(applicationContext, book, index)
+                }
+                adjacentPrefetchJob = scope.launch {
+                    chapterStore.prefetchAdjacent(book, index)
+                }
                 val resumeOffset = if (index == chapterIndex) effectiveFirstOffset else 0
                 // Advance the durable request before starting this chapter.
                 // If the process dies later, recovery starts here and uses the
@@ -276,6 +288,8 @@ class LocalTtsSynthesisService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelfResult(startId)
         } finally {
+            adjacentPrefetchJob?.cancel()
+            adjacentPrefetchJob = null
             session?.close()
             currentChapterTitle = null
             // The native backbone and decoder are roughly 1.1 GB together.
@@ -304,6 +318,8 @@ class LocalTtsSynthesisService : Service() {
         sleepTimerJob = null
         sleepAtElapsed = 0L
         sleepAtChapterEnd = false
+        adjacentPrefetchJob?.cancel()
+        adjacentPrefetchJob = null
         runtime?.cancel()
         task?.cancel()
         LocalTtsNative.cancel()

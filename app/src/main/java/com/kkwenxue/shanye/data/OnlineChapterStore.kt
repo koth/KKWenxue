@@ -1,6 +1,7 @@
 package com.kkwenxue.shanye.data
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -9,6 +10,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -71,10 +73,16 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
         val chapter = requestBook.chapters.getOrNull(chapterIndex) ?: error("章节不在目录中")
         if (requestBook.catalogBookId == null || chapter.body.isNotBlank()) return requestBook
         val key = syncSha256("${requestBook.id}:${sourceKey.orEmpty()}:${chapter.id}")
-        val body = locks.getOrPut(key) { Mutex() }.withLock {
-            val local = runInterruptible(Dispatchers.IO) { readCached(requestBook, chapter, key) }
-            local ?: ChapterRequests.run(interactive) {
+        val lock = locks.getOrPut(key) { Mutex() }
+        val local = lock.withLock {
+            runInterruptible(Dispatchers.IO) { readCached(requestBook, chapter, key) }
+        }
+        // Don't hold the chapter lock while waiting for a background network slot.
+        // If the reader turns the page first, it can fetch using its reserved slot.
+        val body = local ?: ChapterRequests.run(interactive) {
+            lock.withLock {
                 runInterruptible(Dispatchers.IO) {
+                    readCached(requestBook, chapter, key)?.let { return@runInterruptible it }
                     val chapterId = chapter.id.substringAfter(":chapter:", "").substringBefore(":")
                         .toLongOrNull() ?: chapter.id.substringAfter(":source:", "").toLongOrNull()
                         ?: error("章节身份无效")
@@ -128,6 +136,33 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
         return requestBook.copy(chapters = requestBook.chapters.mapIndexed { index, item ->
             if (index == chapterIndex) item.copy(body = body) else item
         })
+    }
+
+    /** Session-scoped prefetch for reading and playback, independent of offline download jobs. */
+    internal suspend fun prefetchAdjacent(
+        book: Book,
+        currentIndex: Int,
+        client: CatalogClient = CatalogClient(),
+        onLoaded: (Int, Chapter) -> Unit = { _, _ -> }
+    ) {
+        if (!book.isOnlineCatalogBook || currentIndex !in book.chapters.indices) return
+        for (index in listOf(currentIndex + 1, currentIndex + 2, currentIndex - 1)) {
+            val ref = book.chapters.getOrNull(index) ?: continue
+            if (ref.body.isNotBlank()) continue
+            val chapter = try {
+                withContext(Dispatchers.IO) {
+                    load(book, index, client, interactive = false).chapters[index]
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // A speculative failure must not interrupt the current chapter.
+                // Opening the target chapter still uses the normal load/retry path.
+                Log.d("OnlineChapterStore", "Adjacent prefetch failed: ${ref.id}", error)
+                continue
+            }
+            withContext(Dispatchers.Main.immediate) { onLoaded(index, chapter) }
+        }
     }
 
     private fun effectiveSourceKey(book: Book): String? {

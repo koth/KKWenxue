@@ -67,6 +67,33 @@ class LazyReadingInstrumentedTest {
         }
     }
 
+    @Test fun completeManifestAcceptsOutOfOrderPagesButRejectsMissingIndexes() {
+        Server {
+            JSONObject()
+                .put("bookId", 77)
+                .put("revision", "r1")
+                .put("chapterCount", 2)
+                .put("items", JSONArray()
+                    .put(JSONObject().put("source_id", 2).put("chapter_index", 1).put("title", "第二章"))
+                    .put(JSONObject().put("source_id", 1).put("chapter_index", 0).put("title", "第一章")))
+        }.use { server ->
+            val manifest = server.client.completeManifest(77)
+            assertEquals(listOf(0, 1), manifest.chapters.map { it.index })
+        }
+        Server {
+            JSONObject()
+                .put("bookId", 77)
+                .put("revision", "r1")
+                .put("chapterCount", 2)
+                .put("items", JSONArray()
+                    .put(JSONObject().put("source_id", 1).put("chapter_index", 0).put("title", "第一章"))
+                    .put(JSONObject().put("source_id", 3).put("chapter_index", 2).put("title", "第三章")))
+        }.use { server ->
+            val failure = runCatching { server.client.completeManifest(77) }.exceptionOrNull()
+            assertTrue(failure?.message?.contains("缺少第 2 项") == true)
+        }
+    }
+
     @Test fun cacheSurvivesReopenAndOfflineAndCorruptionIsRefetched()=runBlocking {
         val ctx=context();val refs=book()
         BookDatabase(ctx).use{it.save(refs)}
@@ -85,6 +112,22 @@ class LazyReadingInstrumentedTest {
         Server{content(revision="wrong")}.use { stale ->
             assertTrue(runCatching{OnlineChapterStore(ctx).load(reopened,1,stale.client)}.isFailure)
             assertNull(OnlineChapterStore(ctx).cached(reopened,1))
+        }
+    }
+
+    @Test fun adjacentPrefetchCachesTheNextTwoChapters()=runBlocking {
+        val ctx=context()
+        val refs=book(4).copy(remoteSource="suduguu")
+        BookDatabase(ctx).use { it.save(refs) }
+        Server { path ->
+            val source=path.substringAfter("/chapters/").substringBefore('?').toLong()
+            content(source, body="第${source}章的预取正文。")
+        }.use { server ->
+            OnlineChapterStore(ctx).prefetchAdjacent(refs, 0, server.client)
+            assertNotNull(OnlineChapterStore(ctx).cached(refs, 1))
+            assertNotNull(OnlineChapterStore(ctx).cached(refs, 2))
+            assertNull(OnlineChapterStore(ctx).cached(refs, 3))
+            assertEquals(2, server.hits.get())
         }
     }
 

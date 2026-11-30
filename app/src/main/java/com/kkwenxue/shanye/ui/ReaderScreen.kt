@@ -140,8 +140,7 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                 if(position==null)needsAnchorRelocation=true else jumpOffset=position.offset
                 pendingBookmark=null
             }
-            book = loaded.copy(chapters=loaded.chapters.mapIndexed { i, ref -> if(kotlin.math.abs(i-chapter)<=2)ref else ref.copy(body="") })
-            withContext(Dispatchers.IO){OnlineChapterPrefetchWorker.enqueue(context, loaded, chapter)}
+            book = loaded.withReaderBodyWindow(chapter)
         } catch (cancelled: CancellationException) { throw cancelled
         } catch (error: Exception) {
             val message = error.message.orEmpty()
@@ -172,6 +171,27 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
             chapterError = error.message ?: "章节加载失败"
         }
         loadingChapter = false
+    }
+    val chapterReady = book.chapters.getOrNull(chapter)?.body?.isNotBlank() == true
+    LaunchedEffect(book.id, book.catalogSourceKey, book.activeRevision, chapter, chapterReady) {
+        if (!book.isOnlineCatalogBook || !chapterReady) return@LaunchedEffect
+        val current = chapter
+        val window = book.withReaderBodyWindow(current)
+        book = window
+        withContext(Dispatchers.IO) {
+            // Keep a durable WorkManager task as a fallback if the reader
+            // process is reclaimed while the speculative download is running.
+            OnlineChapterPrefetchWorker.enqueue(context, window, current)
+        }
+        OnlineChapterStore(context).prefetchAdjacent(window, current) { index, loaded ->
+            if (chapter == current && book.activeRevision == window.activeRevision &&
+                book.catalogSourceKey == window.catalogSourceKey &&
+                book.chapters.getOrNull(index)?.id == loaded.id && book.chapters[index].body.isBlank()
+            ) {
+                // Keep nearby bodies available to the page-turn view as well as on disk.
+                book = book.copy(chapters = book.chapters.toMutableList().apply { this[index] = loaded })
+            }
+        }
     }
     val existingBookmark=store.bookmarks.firstOrNull {
         it.bookId==book.id && store.positionFor(book, it)?.let { p -> p.chapter==chapter && p.offset in info.start until info.end } == true
@@ -502,6 +522,12 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
         )
     }
 }
+
+private fun Book.withReaderBodyWindow(center: Int): Book = copy(
+    chapters = chapters.mapIndexed { index, ref ->
+        if (kotlin.math.abs(index - center) > 2 && ref.body.isNotEmpty()) ref.copy(body = "") else ref
+    }
+)
 
 @Composable
 private fun SentenceActionBar(

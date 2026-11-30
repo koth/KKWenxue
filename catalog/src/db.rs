@@ -1905,14 +1905,19 @@ pub fn canonical_book_id(conn: &Connection, book_id: i64) -> rusqlite::Result<Op
     let mut stmt = conn.prepare(
         "SELECT COALESCE(b.book_id,b.id) AS logical_id,
                 SUM(CASE WHEN bs.binding_state='confirmed' THEN 1 ELSE 0 END) AS confirmed_count,
-                SUM(CASE WHEN bs.binding_state='confirmed' AND bs.is_preferred=1 THEN 1 ELSE 0 END) AS preferred_count,
+                 MAX(CASE WHEN bs.binding_state='confirmed' AND EXISTS(
+                     SELECT 1 FROM source_chapters sc
+                     WHERE sc.book_source_id=bs.book_source_id
+                 ) THEN 1 ELSE 0 END) AS manifest_ready,
                 MAX(CASE WHEN b.meta_level >= 2 THEN 1 ELSE 0 END) AS rich_metadata,
-                MAX(COALESCE(b.detail_at,0)) AS detail_at
+                 SUM(CASE WHEN bs.binding_state='confirmed' AND bs.is_preferred=1 THEN 1 ELSE 0 END) AS preferred_count,
+                 MAX(COALESCE(b.detail_at,0)) AS detail_at
          FROM books b
          LEFT JOIN book_sources bs ON bs.book_id=COALESCE(b.book_id,b.id)
          WHERE b.canonical_title=?1 AND b.canonical_author=?2
          GROUP BY COALESCE(b.book_id,b.id)
-         ORDER BY confirmed_count DESC,preferred_count DESC,rich_metadata DESC,
+         ORDER BY confirmed_count DESC,manifest_ready DESC,rich_metadata DESC,
+                  preferred_count DESC,
                   detail_at DESC,logical_id ASC",
     )?;
     stmt.query_row(params![title, author], |r| r.get(0))
@@ -2614,9 +2619,10 @@ pub fn source_chapter_canonical_id(
          ORDER BY CASE WHEN sc.chapter_id=?3 THEN 0 WHEN sc.source_chapter_id=?3 THEN 1 ELSE 2 END
          LIMIT 1",
         params![book_id, source_key, chapter_id],
-        |r| r.get(0),
+        |r| r.get::<_, Option<i64>>(0),
     )
     .optional()
+    .map(|value| value.flatten())
 }
 
 pub fn source_chapter_by_external_id(
@@ -2886,6 +2892,7 @@ pub fn search(
     let sql = format!(
         "SELECT {BOOK_COLUMNS} FROM books
          WHERE (title LIKE ?1 OR author LIKE ?1)
+            AND COALESCE(match_state,'confirmed') <> 'duplicate'
            AND (?2 IS NULL OR COALESCE(book_id,id) > ?2)
          ORDER BY last_update_at DESC, COALESCE(book_id,id) DESC LIMIT ?3"
     );
@@ -2911,6 +2918,7 @@ pub fn list_by_category(
         "SELECT {BOOK_COLUMNS} FROM books
          WHERE (?1 IS NULL OR category = ?1)
            AND (?2 IS NULL OR status = ?2)
+            AND COALESCE(match_state,'confirmed') <> 'duplicate'
            AND (?3 IS NULL OR COALESCE(book_id,id) < ?3)
          ORDER BY {order} LIMIT ?4"
     );
@@ -2990,6 +2998,37 @@ pub fn manifest_revision(conn: &Connection, book_id: i64) -> rusqlite::Result<St
 mod tests {
     use super::*;
     use crate::sources::{SourceAdapter, Sudugu520Adapter, SuduguuAdapter};
+
+    #[test]
+    fn source_chapter_canonical_id_allows_unmapped_source_chapters() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO books(id,title,author) VALUES(7974,'剑烛大荒','爱潜水的乌贼')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO book_sources(
+                 book_id,source_key,external_book_id,binding_state
+             ) VALUES(7974,'sudugu520','516','confirmed')",
+            [],
+        )
+        .unwrap();
+        let book_source_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO source_chapters(
+                 book_source_id,external_chapter_id,chapter_id,ordinal,source_title
+             ) VALUES(?1,'6659889986',NULL,22,'第二十三章')",
+            params![book_source_id],
+        )
+        .unwrap();
+
+        assert_eq!(
+            source_chapter_canonical_id(&conn, 7974, "sudugu520", 6659889986).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn migration_keeps_legacy_book_and_chapter_data_source_scoped() {

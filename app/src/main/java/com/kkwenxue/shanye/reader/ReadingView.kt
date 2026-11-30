@@ -107,7 +107,8 @@ class ReadingView(context:Context):View(context) {
 
     fun configure(book:Book,chapter:Int,requestedOffset:Int,fontSize:Int,spacious:Boolean,serif:Boolean,
                   ink:Int,muted:Int,paper:Int=paperColor,turnStyle:PageTurnStyle=style,script:ChineseScript=this.script) {
-        val contentChanged = this.book?.chapters?.getOrNull(chapter)?.body != book.chapters.getOrNull(chapter)?.body
+        val previousBook = this.book
+        val contentChanged = previousBook?.chapters?.getOrNull(chapter) != book.chapters.getOrNull(chapter)
         val layoutChanged=contentChanged || this.book?.id!=book.id || this.fontSize!=fontSize || this.spacious!=spacious || this.serif!=serif || this.script!=script
         val chapterChanged=this.chapterIndex!=chapter
         if(layoutChanged || chapterChanged || textColor!=ink || paperColor!=paper || style!=turnStyle) {
@@ -122,6 +123,13 @@ class ReadingView(context:Context):View(context) {
         body.letterSpacing=.015f
         body.color=ink
         if(layoutChanged) { chapterCache.clear(); sentenceCache.clear(); displayTextCache.clear() }
+        else if (previousBook !== book) {
+            // Prefetch can replace or release adjacent bodies without changing the visible page.
+            fun stale(index: Int) = previousBook?.chapters?.getOrNull(index) != book.chapters.getOrNull(index)
+            chapterCache.keys.removeAll(::stale)
+            sentenceCache.keys.removeAll(::stale)
+            displayTextCache.keys.removeAll(::stale)
+        }
         if(layoutChanged || chapterChanged || pages.isEmpty()) {
             anchor=savedAnchor
             repaginate()

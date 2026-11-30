@@ -627,11 +627,16 @@ private fun SourceSwitchDialog(
     LaunchedEffect(book.id, book.catalogBookId, currentSourceKey) {
         try {
             val result = withContext(Dispatchers.IO) {
-                catalog.sources(requireNotNull(book.catalogBookId), currentSourceKey)
+                catalog.sources(
+                    requireNotNull(book.catalogBookId),
+                    currentSourceKey,
+                    expectedTitle = book.title,
+                    expectedAuthor = book.author
+                )
             }
             resolvedCatalogBookId = result.bookId
             sources = result.items
-                .filter { it.sourceKey.isNotBlank() }
+                .filter { it.sourceKey.isNotBlank() && it.state != "mismatch" }
                 .distinctBy { it.sourceKey }
             selected = sources.firstOrNull { it.sourceKey != currentSourceKey && it.available }?.sourceKey
         } catch (e: Exception) {
@@ -671,7 +676,12 @@ private fun SourceSwitchDialog(
                         Column {
                             Text("${source.displayName}（${source.sourceKey}）")
                             Text(
-                                if (source.available) "${source.title} · ${source.author}" else "本书暂无此来源",
+                                when {
+                                    source.state == "mismatch" ->
+                                        "来源信息与《${book.title}》不匹配，已禁止切换"
+                                    source.available -> "${source.title} · ${source.author}"
+                                    else -> "本书暂无此来源"
+                                },
                                 fontSize = 11.sp,
                                 color = if (source.available) Muted else Color(0xFFAA5544)
                             )
@@ -691,7 +701,7 @@ private fun SourceSwitchDialog(
                                                 }
                                                 resolvedCatalogBookId = checked.bookId
                                                 sources = checked.items
-                                                    .filter { it.sourceKey.isNotBlank() }
+                                                    .filter { it.sourceKey.isNotBlank() && it.state != "mismatch" }
                                                     .distinctBy { it.sourceKey }
                                                 selected = checked.items
                                                     .firstOrNull { it.sourceKey == source.sourceKey && it.available }
@@ -784,7 +794,8 @@ private fun CatalogBookDialog(item: CatalogBook, context: android.content.Contex
     var phase by remember { mutableStateOf("") }
     var sourceMenu by remember { mutableStateOf(false) }
     val sourceOptions = item.sources.filter { it.available && it.enabled }.ifEmpty {
-        item.sourceKey?.let { listOf(CatalogSource(it, "", item.title, item.author, "confirmed", true)) }.orEmpty()
+        if (item.sources.isNotEmpty()) emptyList()
+        else item.sourceKey?.let { listOf(CatalogSource(it, "", item.title, item.author, "confirmed", true)) }.orEmpty()
     }
     var selectedSource by remember {
         mutableStateOf(
@@ -817,11 +828,19 @@ private fun CatalogBookDialog(item: CatalogBook, context: android.content.Contex
             }
             Text("${item.wordsLabel} · ${item.chapterNo} 章 · 更新 ${item.lastUpdate.ifBlank { "未知" }}", Modifier.padding(top=10.dp), color=Muted, fontSize=12.sp)
             Text(item.latestChapter.ifBlank { "暂无最新章节" }, Modifier.padding(top=10.dp), color=Ink, fontSize=13.sp)
+            if (sourceOptions.isEmpty()) {
+                Text(
+                    "没有与本书书名和作者匹配的可用来源",
+                    Modifier.padding(top = 12.dp),
+                    color = Color(0xFFAA5544),
+                    fontSize = 12.sp
+                )
+            }
             if (error != null) Text(error ?: "", Modifier.padding(top=12.dp), color=Color(0xFFAA5544), fontSize=12.sp)
             if (importing) Row(Modifier.padding(top=16.dp), verticalAlignment=Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(20.dp), color=Accent, strokeWidth=2.dp); Text(phase, Modifier.padding(start=10.dp), color=Muted, fontSize=12.sp) }
         }},
         dismissButton={ TextButton(enabled=!importing, onClick=onDismiss) { Text("关闭", color=Muted) } },
-        confirmButton={ Button(enabled=!importing, onClick={
+        confirmButton={ Button(enabled=!importing && selectedSource != null, onClick={
             setImporting(true); error = null
             scope.launch {
                 try {

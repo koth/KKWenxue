@@ -56,6 +56,8 @@ private val LocalVoiceOptions = listOf(
     LocalVoiceOption("clone-linchuan-zonos3-v1", "林川"),
     LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v1", "年轻说书人"),
     LocalVoiceOption("clone-nianqingshuoshuren2-zonos3-v1", "年轻说书人2"),
+    LocalVoiceOption("clone-qingnianshuoshuren1-zonos3-v1", "青年说书人1"),
+    LocalVoiceOption("clone-qingnianshuoshuren2-zonos3-v1", "青年说书人2"),
     LocalVoiceOption("clone-shuoshuxiansheng-zonos3-v1", "说书先生")
 )
 
@@ -120,6 +122,7 @@ internal fun AudioPlayerScreen(
         ?: if (chapterEntry) initial else active ?: library.lastPlayed(visible)
             ?: visible.firstOrNull()?.let { library.preferred(visible, it.chapterId) }
     val displayBook = book ?: displayItem?.let { item -> Library.books.firstOrNull { it.id == item.bookId } }
+    val localBook = displayBook ?: book
     val localLive by LocalTtsLivePlayback.state.collectAsState()
     val localLiveForBook = localLive.takeIf {
         displayBook?.id == it.bookId && it.phase in setOf(
@@ -238,12 +241,16 @@ internal fun AudioPlayerScreen(
         }
     }
     fun importAudio() = importFile.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
-    val localBook = displayBook ?: book
     val localChapterIndex = localLive.chapterIndex.takeIf { liveBelongsToBook && it in (localBook?.chapters?.indices ?: IntRange.EMPTY) }
         ?: initialChapterIndex
         ?: displayItem?.chapterIndex
         ?: 0
     val localChapterEntry = localBook != null && localChapterIndex in localBook.chapters.indices
+    val playerSubtitle = localLiveForBook
+        ?.let { localBook?.chapters?.getOrNull(it.chapterIndex)?.title }
+        ?: displayItem?.title
+        ?: requestedChapter?.title
+        ?: "选择一种朗读方式开始"
     val localStartOffset = if (book == null && displayItem != null) {
         displayItem.offsetAt(position) ?: 0
     } else {
@@ -374,7 +381,7 @@ internal fun AudioPlayerScreen(
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=24.dp)) {
             AudioWorkbenchHeader(
                 title = displayBook?.title ?: "听书工作台",
-                subtitle = displayItem?.title ?: requestedChapter?.title ?: "选择一种朗读方式开始",
+                subtitle = playerSubtitle,
                 mode = workbenchMode,
                 onModeSelected = { selected ->
                     when (selected) {
