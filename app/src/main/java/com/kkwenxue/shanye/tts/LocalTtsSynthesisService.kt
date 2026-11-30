@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -51,6 +54,8 @@ class LocalTtsSynthesisService : Service() {
     private var sleepTimerJob: Job? = null
     private var sleepAtElapsed = 0L
     private var sleepAtChapterEnd = false
+    private var mediaSession: MediaSession? = null
+    private var mediaStateJob: Job? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -105,6 +110,23 @@ class LocalTtsSynthesisService : Service() {
             }
         }
         return START_REDELIVER_INTENT
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        mediaSession = MediaSession(this, "山页本地朗读").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onStop() {
+                    LocalTtsJobStore.clear(applicationContext)
+                    stopSynthesis()
+                    stopSelf()
+                }
+            })
+            isActive = true
+        }
+        mediaStateJob = scope.launch {
+            LocalTtsLivePlayback.state.collect { publishMediaState(it) }
+        }
     }
 
     private fun startForegroundNow() {
@@ -307,9 +329,42 @@ class LocalTtsSynthesisService : Service() {
     }
 
     private fun updateNotification(text: String) {
+        publishMediaState(LocalTtsLivePlayback.state.value, text)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun publishMediaState(state: LocalTtsLiveState, statusOverride: String? = null) {
+        val session = mediaSession ?: return
+        val phase = state.phase
+        if (phase == LocalTtsLivePhase.IDLE && currentChapterTitle == null) return
+        val active = phase in setOf(
+            LocalTtsLivePhase.PREPARING,
+            LocalTtsLivePhase.PREBUFFERING,
+            LocalTtsLivePhase.SYNTHESIZING,
+            LocalTtsLivePhase.PLAYING
+        )
+        val playbackState = when (phase) {
+            LocalTtsLivePhase.PLAYING -> PlaybackState.STATE_PLAYING
+            LocalTtsLivePhase.COMPLETED -> PlaybackState.STATE_STOPPED
+            LocalTtsLivePhase.FAILED, LocalTtsLivePhase.STOPPED -> PlaybackState.STATE_ERROR
+            else -> PlaybackState.STATE_BUFFERING
+        }
+        session.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, currentChapterTitle ?: "本地语音朗读")
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, "本地实时")
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, state.currentText ?: "")
+                .build()
+        )
+        session.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_STOP)
+                .setState(playbackState, state.playedPositionMs.toLong(), if (phase == LocalTtsLivePhase.PLAYING) AudioPlayback.speed else 0f)
+                .build()
+        )
         getSystemService(NotificationManager::class.java).notify(
             NOTIFICATION_ID,
-            notification(text)
+            notification(statusOverride ?: state.status.ifBlank { "正在合成并播放当前章节" }, active)
         )
     }
 
@@ -402,7 +457,7 @@ class LocalTtsSynthesisService : Service() {
         }
     }
 
-    private fun notification(text: String = "正在合成并播放当前章节"): Notification {
+    private fun notification(text: String = "正在合成并播放当前章节", active: Boolean = true): Notification {
         val open = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -415,21 +470,27 @@ class LocalTtsSynthesisService : Service() {
         )
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_audio)
-            .setContentTitle(currentChapterTitle ?: "本地语音合成")
+            .setContentTitle(currentChapterTitle ?: "本地语音朗读")
             .setContentText(text)
             .setContentIntent(open)
-            .setOngoing(true)
+            .setOngoing(active)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setCategory(Notification.CATEGORY_SERVICE)
+            .setCategory(Notification.CATEGORY_TRANSPORT)
             .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "停止", stop).build())
+            .setStyle(mediaSession?.let { Notification.MediaStyle().setMediaSession(it.sessionToken).setShowActionsInCompactView(0) })
             .build()
     }
 
     override fun onDestroy() {
         stopSynthesis()
         activeJobKey = null
+        mediaStateJob?.cancel()
+        mediaStateJob = null
+        mediaSession?.isActive = false
+        mediaSession?.release()
+        mediaSession = null
         audioLibrary?.close()
         audioLibrary = null
         scope.cancel()

@@ -9,13 +9,13 @@
     {
       "speaker": "clone:shuoshuxiansheng-zonos3-v2",
       "name": "说书先生",
-      "codes_path": "voices/青年说书人1.codes.npy",
+      "codes_path": "voices/说书先生.codes.npy",
       "reference_text": "这三年来，他受尽冷眼，尝遍屈辱。\n可谁也没有想到，那枚沉寂了整整三年的古戒，竟在这一刻，微微颤动起来。\n下一瞬，一股恐怖的气息，冲天而起！"
     },
     {
       "speaker": "clone:nianqingshuoshuren-zonos3-v2",
       "name": "青年说书人",
-      "codes_path": "voices/青年说书人2.codes.npy",
+      "codes_path": "voices/青年说书人.codes.npy",
       "reference_text": "“哥们，你看看这是多少。” 杨逍指着计价器问。司机师傅憨厚的笑了笑，随即从将手伸进裤子右侧的那个小口袋，从里面摸出来一个车钥匙那么大的，小型的黑色遥控器。"
     }
   ]

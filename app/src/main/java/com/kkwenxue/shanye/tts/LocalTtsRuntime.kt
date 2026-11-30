@@ -5,6 +5,7 @@ import android.app.ActivityManager
 import android.os.Build
 import android.os.Process
 import android.os.PowerManager
+import android.os.PerformanceHintManager
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -521,10 +522,22 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
         val tid = Process.myTid()
         val previous = runCatching { Process.getThreadPriority(tid) }
             .getOrDefault(Process.THREAD_PRIORITY_DEFAULT)
-        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND) }
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+        val hintSession = if (Build.VERSION.SDK_INT >= 31) {
+            runCatching {
+                context.getSystemService(PerformanceHintManager::class.java)
+                    ?.createHintSession(intArrayOf(tid), 50_000_000L)
+                    ?.also { it.setPreferPowerEfficiency(false) }
+            }.getOrNull()
+        } else null
+        val startedAt = System.nanoTime()
         return try {
             block()
         } finally {
+            hintSession?.let { hint ->
+                runCatching { hint.reportActualWorkDuration(System.nanoTime() - startedAt) }
+                runCatching { hint.close() }
+            }
             runCatching { Process.setThreadPriority(previous) }
         }
     }
