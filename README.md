@@ -60,7 +60,7 @@ python3 -m local.launcher --open
 
 命令行也可以拉取：`python3 -m local.pull_book` 列出服务器书籍，`python3 -m local.pull_book --book-id BOOK_ID --chapters 984-986` 拉取指定范围；省略 `--chapters` 拉取服务器保存的已有章节。开发模式 `cd web && npm run dev` 的 `http://127.0.0.1:5173` 通过本地启动器连接服务器。
 
-正式合成使用 ZONOS3-Mini C++ CUDA 引擎，提供林川、说书先生和青年说书人音色，默认说书先生、1.0 倍速和 180ms 额外句间停顿。工作台支持上传 3–30 秒 MP3/M4A/WAV 录音创建新音色，首次在本机编码，发布后合成时复用缓存；逐字稿可选。支持试听、持久任务、暂停/继续、失败重试、同步播放、M4A/JSON/ZIP 下载；旧任务及历史音频保留可播放。
+正式合成使用 ZONOS3-Mini C++ CUDA 引擎，提供林川、说书先生、青年说书人和利落说书人音色，默认利落说书人、1.0 倍速和 180ms 额外句间停顿。工作台支持上传 3–30 秒 MP3/M4A/WAV 录音创建新音色，首次在本机编码，发布后合成时复用缓存；逐字稿可选。支持试听、持久任务、暂停/继续、失败重试、同步播放、M4A/JSON/ZIP 下载；旧任务及历史音频保留可播放。
 
 重新生成 App 预置音色的 `.codes.npy` 文件时，请按 [本地 TTS 音色编码文档](docs/local-tts-voice-encoding.md) 操作。Windows 下编码器的可执行文件和 `ggml` DLL 位于不同目录，且应先将参考音频转换为 ASCII 路径的 44.1kHz 单声道 WAV。
 

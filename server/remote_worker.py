@@ -297,22 +297,33 @@ class RemoteWorker:
                     raise DomainError("重试任务 ID 无效") from None
                 parent_id = self.local_job(f"relay:{retry_of}")
                 if not parent_id:
-                    raise DomainError("找不到原合成任务，请重新派发所需章节", 404)
-                with closing(connect(self.settings)) as db:
-                    # Follow automatic/local retries so a repeated manual retry reuses the latest work.
-                    while child := db.execute("SELECT id FROM jobs WHERE parent_job_id=? ORDER BY created DESC LIMIT 1", (parent_id,)).fetchone():
-                        parent_id = child[0]
-                    parent = detail(db, parent_id)
-                    if request != parent["request"]:
-                        raise DomainError("重试必须沿用原任务的文本、音色和参数", 409)
-                    if parent["state"] in {"failed", "partial_failed"}:
-                        local_id = action(db, self.settings, parent_id, "retry-failed", key)
-                    elif parent["state"] != "cancelled":
-                        # Already recovering/completed: wait for/reuse it, never duplicate synthesis.
-                        local_id = submit(db, self.settings, request, key, "synthesis",
-                                          db.execute("SELECT * FROM jobs WHERE id=?", (parent_id,)).fetchone(), parent["config"])
-                    else:
-                        raise DomainError("原任务已取消，请重新派发", 409)
+                    # A relay task can fail before the adapter has materialized
+                    # its local job (for example, while a newly published
+                    # voice is still missing on the GPU host).  The Android
+                    # request carries the complete inline chapter snapshot,
+                    # so it is safe to recover by submitting that snapshot as
+                    # a fresh local job instead of making the user reselect
+                    # every chapter.
+                    if not request.get("inline_chapters"):
+                        raise DomainError("找不到原合成任务，请重新派发所需章节", 404)
+                    with closing(connect(self.settings)) as db:
+                        local_id = submit(db, self.settings, request, key, "synthesis")
+                else:
+                    with closing(connect(self.settings)) as db:
+                        # Follow automatic/local retries so a repeated manual retry reuses the latest work.
+                        while child := db.execute("SELECT id FROM jobs WHERE parent_job_id=? ORDER BY created DESC LIMIT 1", (parent_id,)).fetchone():
+                            parent_id = child[0]
+                        parent = detail(db, parent_id)
+                        if request != parent["request"]:
+                            raise DomainError("重试必须沿用原任务的文本、音色和参数", 409)
+                        if parent["state"] in {"failed", "partial_failed"}:
+                            local_id = action(db, self.settings, parent_id, "retry-failed", key)
+                        elif parent["state"] != "cancelled":
+                            # Already recovering/completed: wait for/reuse it, never duplicate synthesis.
+                            local_id = submit(db, self.settings, request, key, "synthesis",
+                                              db.execute("SELECT * FROM jobs WHERE id=?", (parent_id,)).fetchone(), parent["config"])
+                        else:
+                            raise DomainError("原任务已取消，请重新派发", 409)
             else:
                 with closing(connect(self.settings)) as db:
                     local_id = submit(db, self.settings, request, key, "synthesis")

@@ -39,7 +39,8 @@ private data class SynthesisVoice(val id: String, val name: String, val custom: 
 private val NarratorVoices = listOf(
     SynthesisVoice("clone-linchuan-zonos3-v1", "林川 · 克隆音色", custom = true),
     SynthesisVoice("clone-shuoshuxiansheng-zonos3-v2", "说书先生 · 服务器预置", custom = true),
-    SynthesisVoice("clone-nianqingshuoshuren-zonos3-v2", "青年说书人 · 服务器预置", custom = true)
+    SynthesisVoice("clone-nianqingshuoshuren-zonos3-v2", "青年说书人 · 服务器预置", custom = true),
+    SynthesisVoice("clone-liluoshuoshuren-zonos3-v1", "利落说书人 · 服务器预置", custom = true)
 )
 
 // Keep the relay request's stable preset ID internal to the selection label.
@@ -84,7 +85,7 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
     var matchedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
     var selectedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
     var parsedExpression by remember(selectedBookId) { mutableStateOf("") }
-    var voiceId by rememberSaveable { mutableStateOf("clone-shuoshuxiansheng-zonos3-v2") }
+    var voiceId by rememberSaveable { mutableStateOf("clone-liluoshuoshuren-zonos3-v1") }
     var exportSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
     var bookMenu by remember { mutableStateOf(false) }
     var voiceMenu by remember { mutableStateOf(false) }
@@ -134,8 +135,9 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
             voiceId == "clone-shuoshuxiansheng-zonos3-v1" ||
             voiceId == "clone-nianqingshuoshuren-zonos3-v1" ||
             voiceId == "clone-nianqingshuoshuren2-zonos3-v1" ||
+            voiceId == "clone-shuoshuxiansheng-zonos3-v2" ||
             SynthesisVoices.none { it.id == voiceId }) {
-            voiceId = "clone-shuoshuxiansheng-zonos3-v2"
+            voiceId = "clone-liluoshuoshuren-zonos3-v1"
         }
         try { connection = withContext(Dispatchers.IO) { repository.settings.load() } }
         catch (_: Exception) { networkError = "服务器设置无法读取，请重新填写接入凭据" }

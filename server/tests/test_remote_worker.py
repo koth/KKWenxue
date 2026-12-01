@@ -242,6 +242,26 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(DomainError,'沿用原任务'):
             self.worker.submit_local(changed)
 
+    def test_manual_retry_recovers_when_original_relay_job_never_reached_local_queue(self):
+        request = {**self.task["payload"]["request"], "inline_chapters": [{"id": self.chapters[0]}]}
+        task = {
+            **self.task,
+            "id": "44444444-4444-4444-8444-444444444444",
+            "payload": {"request": {**request}, "retry_of": self.task["id"]},
+        }
+        self.worker.local_job = Mock(return_value=None)
+        self.worker.local_detail = Mock(return_value={"state": "queued"})
+        with patch("server.remote_worker.submit", return_value="fresh-local") as submit:
+            self.assertEqual("fresh-local", self.worker.submit_local(task))
+        submit.assert_called_once()
+        args = submit.call_args.args
+        self.assertIs(args[1], self.settings)
+        self.assertEqual(request["book_id"], args[2]["book_id"])
+        self.assertEqual(request["chapter_ids"], args[2]["chapter_ids"])
+        self.assertEqual(request["inline_chapters"], args[2]["inline_chapters"])
+        self.assertEqual("relay:" + task["id"], args[3])
+        self.assertEqual("synthesis", args[4])
+
     def test_cancelled_or_export_failure_does_not_trigger_synthesis_retry(self):
         for current in [{'state':'cancelled','counts':{'failed':1}}, {'state':'failed','counts':{'failed':0}}]:
             self.assertFalse(self.worker.retryable_synthesis(current))
