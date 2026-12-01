@@ -35,7 +35,10 @@ internal data class AudioReadingAnchor(
 }
 
 internal data class ListeningCheckpoint(
-    val artifactId: String, val anchor: AudioReadingAnchor, val updatedAt: Long
+    val artifactId: String,
+    val anchor: AudioReadingAnchor,
+    val updatedAt: Long,
+    val mediaPositionMs: Int? = null
 )
 
 data class AudioChapter(
@@ -117,6 +120,40 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
         prefs.edit().putInt("position:${item.id}", position.coerceIn(0, item.durationMs)).apply()
     }
 
+    /**
+     * Return the shared listening position for an audio artifact.
+     *
+     * Imported audio and local realtime TTS deliberately write the same
+     * book-level checkpoint. Looking only at `position:<artifact>` would make
+     * switching between the two modes jump backwards to an older per-file
+     * position, so the book checkpoint is the source of truth whenever it
+     * points at this chapter.
+     */
+    fun latestPlaybackPosition(item: AudioChapter): Int? {
+        val checkpoint = latestPlaybackCheckpoint(item.bookId) ?: return null
+        if (checkpoint.anchor.chapterId != item.chapterId) return null
+        if (checkpoint.artifactId == item.id) {
+            checkpoint.mediaPositionMs?.let { return it.coerceIn(0, item.durationMs) }
+        }
+        val lastTextOffset = item.cues
+            .filter { it.kind != "title" }
+            .maxOfOrNull { it.end }
+            ?: 0
+        if (checkpoint.anchor.textOffset >= lastTextOffset && lastTextOffset > 0) {
+            return item.durationMs
+        }
+        return item.positionFor(checkpoint.anchor.textOffset)
+            .coerceIn(0, item.durationMs)
+    }
+
+    /** Position to use when entering an existing audio artifact. */
+    fun resumePlaybackPosition(item: AudioChapter): Int =
+        latestPlaybackPosition(item) ?: position(item)
+
+    /** Resolve the shared audio/TTS checkpoint into the current text catalogue. */
+    fun latestReadingPosition(book: Book): ReadingPosition? =
+        latestPlaybackCheckpoint(book.id)?.anchor?.positionIn(book)
+
     /** Publish a locally generated chapter using the same immutable manifest contract as server artifacts. */
     fun registerLocalChapter(
         book: Book, chapterIndex: Int, voiceKey: String, voiceName: String, audio: File,
@@ -164,6 +201,7 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
                 JSONObject().put("artifact", item.id).put("chapter", item.chapterId)
                     .put("offset", textOffset).put("revision", item.sourceRevision)
                     .put("anchor", anchor.migration?.json())
+                    .put("mediaPositionMs", offset)
                     .put("updatedAt", System.currentTimeMillis()).toString())
         }
         edit.apply()
@@ -209,9 +247,16 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
 
     fun lastPlayed(items: List<AudioChapter>): AudioChapter? {
         val checkpoint = latestPlaybackCheckpoint() ?: return null
-        return items.firstOrNull {
+        items.firstOrNull {
             it.id == checkpoint.artifactId && it.bookId == checkpoint.anchor.bookId && it.chapterId == checkpoint.anchor.chapterId
+        }?.let { return it }
+        // A local-live checkpoint has no artifact ID of its own. Reuse the
+        // preferred artifact from the same chapter and map its text offset;
+        // never fall back to another chapter or the first imported audio.
+        val versions = items.filter {
+            it.bookId == checkpoint.anchor.bookId && it.chapterId == checkpoint.anchor.chapterId
         }
+        return if (versions.isEmpty()) null else preferred(versions, checkpoint.anchor.chapterId)
     }
 
     /** Only the next chapter in the text catalogue may continue automatically. */
@@ -389,7 +434,8 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
                     ListeningCheckpoint(value.getString("artifact"),
                         AudioReadingAnchor(bookId, value.getString("chapter"), value.getInt("offset"),
                             value.opt("revision") as? String, value.optJSONObject("anchor")?.let(::parseAnchor)),
-                        value.getLong("updatedAt"))
+                        value.getLong("updatedAt"),
+                        value.optInt("mediaPositionMs", -1).takeIf { it >= 0 })
                 }.getOrNull()
             }
         private val importLock = Any()

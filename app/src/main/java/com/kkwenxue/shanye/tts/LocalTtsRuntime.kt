@@ -29,7 +29,8 @@ private fun localTtsSha256(value: String): String = MessageDigest.getInstance("S
 private fun localTtsStableSeed(key: LocalTtsSegmentKey): Int =
     key.id().take(8).toLong(16).toInt()
 private const val LOCAL_TTS_PAUSE_RULE_REVISION = "phrase-pauses-v1-${TtsTextNormalizer.REVISION}"
-private const val LOCAL_TTS_SYNTHESIS_POLICY_REVISION = "title-cn-number-v1-loudness-v1-longer-chunks-v2"
+private const val LOCAL_TTS_SYNTHESIS_POLICY_REVISION =
+    "title-cn-number-v1-loudness-v1-longer-chunks-v2-title-only"
 
 private fun localTtsWavHeader(pcmBytes: Int, sampleRate: Int): ByteArray =
     ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
@@ -45,10 +46,11 @@ data class LocalTtsSegmentKey(
     val segmentIndex: Int,
     val text: String,
     val voiceId: String,
+    val voiceRevision: String,
     val modelRevision: String,
     val engineRevision: String
 ) {
-    fun id(): String = localTtsSha256(listOf(bookId, chapterId, sourceRevision, segmentIndex, text, voiceId, modelRevision, engineRevision).joinToString("\u0000"))
+    fun id(): String = localTtsSha256(listOf(bookId, chapterId, sourceRevision, segmentIndex, text, voiceId, voiceRevision, modelRevision, engineRevision).joinToString("\u0000"))
 }
 
 data class LocalTtsSegment(
@@ -237,7 +239,7 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
         val resumeOffset = startOffset.coerceIn(0, chapter.text.length)
         var streamingStarted = resumeOffset <= 0
         var streamOriginMs = 0
-        val chapterId = localTtsSha256("chapter:${book.id}:${chapter.id}:$sourceRevision:${voice.id}:${manifest.revision}")
+        val chapterId = localTtsSha256("chapter:${book.id}:${chapter.id}:$sourceRevision:${voice.id}:${voice.sha256}:${manifest.revision}")
         val output = File(root, "$chapterId.wav")
         val temporary = File(root, ".${chapterId}.${UUID.randomUUID()}.part")
         val wav = WavStreamWriter(temporary, SAMPLE_RATE)
@@ -276,6 +278,7 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
                             piece.index,
                             ttsText,
                             voice.id,
+                            voice.sha256,
                             manifest.revision,
                             "${manifest.engineRevision}:$LOCAL_TTS_SYNTHESIS_POLICY_REVISION"
                         )
@@ -333,14 +336,14 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
                         positionMs += pauseMs
                     }
                 }
-                // The server sends headings through the alignment-aware path. The
-                // native bridge uses the same Chinese alignment heads to stop at
-                // the heading's text boundary instead of guessing from waveform
-                // silence or appending a filler sentence.
-                // Server short_text=auto also protects very short body cues
-                // from unrelated continuations. Use the same alignment-aware
-                // path for headings and short utterances.
-                val titleSynthesis = piece.index < 0 || isShortText(ttsText)
+                // Headings use the alignment-aware path so the native bridge
+                // stops at the heading boundary instead of guessing from
+                // waveform silence or appending a filler sentence.
+                // The alignment/filler path is intentionally reserved for
+                // chapter headings. Applying it to every short body sentence
+                // makes the first sentence on a phone take several native
+                // passes and look permanently stuck at “正在合成当前句…”.
+                val titleSynthesis = piece.index < 0
                 val key = LocalTtsSegmentKey(
                     book.id,
                     chapter.id,
@@ -348,6 +351,7 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
                     piece.index,
                     ttsText,
                     voice.id,
+                    voice.sha256,
                     manifest.revision,
                     "${manifest.engineRevision}:$LOCAL_TTS_SYNTHESIS_POLICY_REVISION"
                 )
@@ -494,6 +498,7 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
         val manager = context.getSystemService(ActivityManager::class.java)
         val power = context.getSystemService(PowerManager::class.java)
         val memoryInfo = ActivityManager.MemoryInfo()
+        var blockedSince = 0L
         while (true) {
             if (cancelled.get()) throw java.util.concurrent.CancellationException("本地语音合成已取消")
             manager?.getMemoryInfo(memoryInfo)
@@ -505,8 +510,28 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
             // the lower thermal levels.
             val tooHot = Build.VERSION.SDK_INT >= 29 && power != null &&
                 power.currentThermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL
-            if (!paused.get() && !memoryInfo.lowMemory && !tooHot && root.usableSpace >= MIN_FREE_BYTES) break
+            val reason = when {
+                paused.get() -> "朗读已暂停"
+                memoryInfo.lowMemory -> "设备内存不足"
+                tooHot -> "设备温度过高"
+                root.usableSpace < MIN_FREE_BYTES -> "存储空间不足"
+                else -> null
+            }
+            if (reason == null) {
+                blockedSince = 0L
+                return
+            }
+            val now = System.nanoTime()
+            if (blockedSince == 0L) blockedSince = now
             state.value = LocalTtsRuntimeState.Paused
+            // Holding the 1.1GB model while waiting for low memory to clear can
+            // make the condition permanent. Fail visibly and let the service
+            // release the model instead of leaving the UI at “正在合成当前句”.
+            if (now - blockedSince >= RESOURCE_WAIT_TIMEOUT_MS * 1_000_000L) {
+                val message = "本地语音合成已停止：$reason，请释放资源后重试"
+                state.value = LocalTtsRuntimeState.Failed(message)
+                throw IllegalStateException(message)
+            }
             Thread.sleep(250)
         }
     }
@@ -577,11 +602,6 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
             TtsTextNormalizer.normalize(piece.text)
         }
         return ChineseScriptConverter.convert(normalized, ChineseScript.SIMPLIFIED)
-    }
-
-    private fun isShortText(text: String): Boolean {
-        val words = text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
-        return words <= 2 && text.count { it.isLetterOrDigit() || it.code > 0x7f } <= SHORT_TEXT_CHAR_LIMIT
     }
 
     /**
@@ -712,10 +732,10 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
         const val DEFAULT_VOICE_ID = "clone-shuoshuxiansheng-zonos3-v2"
         const val PAUSE_RULE_REVISION = "phrase-pauses-v1-tts-text-normalization-v4"
         private const val MIN_FREE_BYTES = 128L * 1024 * 1024
+        private const val RESOURCE_WAIT_TIMEOUT_MS = 15_000L
         private const val TARGET_PIECE_CHARS = 120
         private const val MIN_SOFT_PIECE_CHARS = 80
         private const val MAX_PIECE_CHARS = 160
-        private const val SHORT_TEXT_CHAR_LIMIT = 24
         private const val TARGET_TITLE_PIECE_CHARS = 72
         private const val MIN_TITLE_PIECE_CHARS = 36
         private const val MAX_TITLE_PIECE_CHARS = 120

@@ -11,7 +11,9 @@ val localTtsAssets = layout.buildDirectory.dir("generated/localTtsAssets")
 val localTtsVoiceAssets = listOf(
     Triple("林川", "林川.mp3", "林川.txt") to "LinChuan.codes.npy",
     Triple("说书先生", "说书先生.mp3", "说书先生.txt") to "说书先生.codes.npy",
-    Triple("青年说书人", "青年说书人.mp3", "青年说书人.txt") to "青年说书人.codes.npy"
+    Triple("青年说书人", "青年说书人.mp3", "青年说书人.txt") to "青年说书人.codes.npy",
+    Triple("沉稳青年", "沉稳青年.mp3", "沉稳青年.txt") to "沉稳青年.codes.npy",
+    Triple("利落说书人", "利落说书人.mp3", "利落说书人.txt") to "利落说书人.codes.npy"
 )
 // Android local synthesis only consumes the encoded code files. Keep the source
 // MP3/TXT files in sounds for regeneration and reference metadata, but package
@@ -77,7 +79,7 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
                 "缺少预编码声线：${encoded.absolutePath}"
             }
         }
-        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人")
+        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人、沉稳青年、利落说书人")
     }
 }
 

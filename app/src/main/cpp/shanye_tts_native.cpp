@@ -113,9 +113,11 @@ bool load_codes(const std::string & path, std::vector<int32_t> & out, int & fram
 }
 
 bool ensure_reference_codes(Runtime & runtime, const std::string & path) {
-    if (runtime.reference_codes_path == path && !runtime.reference_codes.empty() && runtime.reference_frames > 0) {
-        return true;
-    }
+    // Voice assets are repaired in place after an APK update. The file path
+    // stays stable while its contents change, so a path-only cache can keep
+    // synthesizing with the previous recording for the rest of this process.
+    // These files are only a few KB; validate the contents before each native
+    // take and retain the vector only when every code is unchanged.
     std::vector<int32_t> codes;
     int frames = 0;
     if (!load_codes(path, codes, frames)) {
@@ -123,6 +125,10 @@ bool ensure_reference_codes(Runtime & runtime, const std::string & path) {
         runtime.reference_codes_path.clear();
         runtime.reference_frames = 0;
         return false;
+    }
+    if (runtime.reference_codes_path == path && runtime.reference_frames == frames &&
+        !runtime.reference_codes.empty() && runtime.reference_codes == codes) {
+        return true;
     }
     runtime.reference_codes = std::move(codes);
     runtime.reference_codes_path = path;

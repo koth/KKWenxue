@@ -35,6 +35,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+internal fun localTtsStartOffset(requested: Int, persisted: Int?, recoverPending: Boolean): Int =
+    if (recoverPending) maxOf(requested.coerceAtLeast(0), persisted ?: 0)
+    else requested.coerceAtLeast(0)
+
 /**
  * Own foreground service for local TTS.
  *
@@ -94,6 +98,16 @@ class LocalTtsSynthesisService : Service() {
                     )
                     startForegroundNow()
                     syncSleepTimerFromPlayback()
+                    // A new request (chapter or voice switch) must actively
+                    // cancel the old native take before the new coroutine
+                    // waits on synthesisMutex. Otherwise the old JNI call can
+                    // keep the live session in “正在合成当前句…” indefinitely
+                    // while the replacement request is queued behind it.
+                    if (activeJobKey != null && activeJobKey != jobKey) {
+                        runtime?.cancel()
+                        LocalTtsNative.cancel()
+                        LocalTtsLivePlayback.stopActive()
+                    }
                     task?.cancel()
                     activeJobKey = jobKey
                     task = scope.launch {
@@ -103,7 +117,8 @@ class LocalTtsSynthesisService : Service() {
                             effectiveJob.voiceId,
                             effectiveJob.startOffset,
                             startId,
-                            jobId
+                            jobId,
+                            recoverPending = stored != null
                         )
                     }
                 }
@@ -150,7 +165,8 @@ class LocalTtsSynthesisService : Service() {
         voiceId: String,
         requestedStartOffset: Int,
         startId: Int,
-        jobId: String
+        jobId: String,
+        recoverPending: Boolean
     ) {
         // The JNI model and its cancellation flag are process-global. A stop
         // followed immediately by a voice switch can otherwise let the new
@@ -162,7 +178,8 @@ class LocalTtsSynthesisService : Service() {
                 voiceId,
                 requestedStartOffset,
                 startId,
-                jobId
+                jobId,
+                recoverPending
             )
         }
     }
@@ -173,7 +190,8 @@ class LocalTtsSynthesisService : Service() {
         voiceId: String,
         requestedStartOffset: Int,
         startId: Int,
-        jobId: String
+        jobId: String,
+        recoverPending: Boolean
     ) {
         AudioPlayback.restore(applicationContext)
         val localRuntime = LocalTtsRuntime(applicationContext)
@@ -201,11 +219,13 @@ class LocalTtsSynthesisService : Service() {
             session?.status("正在加载本地语音模型…", LocalTtsLivePhase.PREPARING)
 
             withContext(Dispatchers.IO) { localRuntime.prepare() }
-            val persistedOffset = library.localTtsResumeOffset(book.id, requestedChapter.id)
-            // The reader entry point can only provide the beginning of the
-            // visible page. A live checkpoint may be farther into that page,
-            // so never move a recovered synthesis job backwards.
-            val firstOffset = maxOf(requestedStartOffset, persistedOffset ?: 0)
+            // Only redelivery of the same durable job may move forward to its
+            // live checkpoint. A fresh mode switch or an explicit chapter start
+            // must use the caller's shared position exactly, including zero.
+            val persistedOffset = if (recoverPending) {
+                library.localTtsResumeOffset(book.id, requestedChapter.id)
+            } else null
+            val firstOffset = localTtsStartOffset(requestedStartOffset, persistedOffset, recoverPending)
             // If the last safe checkpoint is exactly at the end of a chapter,
             // continue with the next chapter instead of creating an empty
             // AudioTrack stream.
@@ -256,14 +276,65 @@ class LocalTtsSynthesisService : Service() {
                 ) { currentIndex, offset ->
                     library.saveLocalPlaybackPosition(hydrated, currentIndex, offset)
                 }.also { session = it }
-                library.saveLocalPlaybackPosition(hydrated, index, resumeOffset)
+                // LocalTtsJobStore owns recovery intent. Do not turn a sentence
+                // into listened progress before AudioTrack actually starts it.
                 val firstSegmentStatus = if (resumeOffset > 0) "正在合成当前句…" else "正在合成章节标题…"
                 chapterSession.status(firstSegmentStatus, LocalTtsLivePhase.PREBUFFERING)
-                val result = withContext(Dispatchers.IO) {
-                    chapterSession.beginSynthesis(firstSegmentStatus)
-                    localRuntime.synthesizeChapterStreaming(
-                        hydrated, index, voiceId, startOffset = resumeOffset
-                    ) { segment -> chapterSession.offer(segment) }
+                val watchdog = scope.launch {
+                    var previousProgress: List<Int>? = null
+                    var lastProgressAt = System.nanoTime()
+                    while (true) {
+                        delay(1_000)
+                        if (activeJobKey != jobId) break
+                        val current = LocalTtsLivePlayback.state.value
+                        if (current.bookId != hydrated.id || current.chapterId != chapter.id) continue
+                        val progress = listOf(
+                            current.totalSegments,
+                            current.generatedSegments,
+                            current.playedSegments,
+                            current.generatedPcmMs,
+                            current.playedPositionMs
+                        )
+                        val now = System.nanoTime()
+                        if (progress != previousProgress) {
+                            previousProgress = progress
+                            lastProgressAt = now
+                            continue
+                        }
+                        if (current.phase !in setOf(
+                                LocalTtsLivePhase.PREBUFFERING,
+                                LocalTtsLivePhase.SYNTHESIZING,
+                                LocalTtsLivePhase.PLAYING
+                            )) {
+                            lastProgressAt = now
+                            continue
+                        }
+                        if (now - lastProgressAt >= NO_PROGRESS_TIMEOUT_MS * 1_000_000L) {
+                            val error = IllegalStateException(
+                                "本地语音合成长时间没有进展，请检查设备内存、温度和存储空间后重试"
+                            )
+                            LocalTtsJobStore.saveError(applicationContext, error.message!!)
+                            chapterSession.fail(error)
+                            // A coroutine timeout alone cannot interrupt a
+                            // blocking JNI take. Native cancellation is what
+                            // lets the worker leave synthesisMutex and release
+                            // the model; the FAILED state remains user-visible.
+                            localRuntime.cancel()
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelfResult(startId)
+                            break
+                        }
+                    }
+                }
+                val result = try {
+                    withContext(Dispatchers.IO) {
+                        chapterSession.beginSynthesis(firstSegmentStatus)
+                        localRuntime.synthesizeChapterStreaming(
+                            hydrated, index, voiceId, startOffset = resumeOffset
+                        ) { segment -> chapterSession.offer(segment) }
+                    }
+                } finally {
+                    watchdog.cancel()
                 }
                 withContext(Dispatchers.IO) {
                     // "本章结束" must drain this chapter's queued PCM but
@@ -272,12 +343,15 @@ class LocalTtsSynthesisService : Service() {
                         keepActive = index < book.chapters.lastIndex && !sleepAtChapterEnd
                     )
                 }
-                val published = library.registerLocalChapter(
+                library.registerLocalChapter(
                     hydrated, index, result.voiceKey, result.voiceName,
                     result.audio, result.durationMs, result.cues,
                     result.sourceRevision, result.pauseRuleRevision
                 )
-                library.savePlaybackPosition(published, result.durationMs)
+                // Synthesis/publication time is not listened progress. In
+                // particular, keepActive chapters may still be queued behind
+                // earlier audio, so only actual cue callbacks may advance the
+                // shared checkpoint.
                 if (index == book.chapters.lastIndex) {
                     chapterSession.close()
                     session = null
@@ -302,9 +376,15 @@ class LocalTtsSynthesisService : Service() {
             stopSelfResult(startId)
         } catch (cancelled: CancellationException) {
             localRuntime.cancel()
-            session?.stop()
+            // The watchdog publishes FAILED before cancelling native code.
+            // Do not overwrite that actionable error with a generic STOPPED.
+            if (LocalTtsLivePlayback.state.value.phase != LocalTtsLivePhase.FAILED) {
+                session?.stop()
+            }
             throw cancelled
-        } catch (error: Exception) {
+        } catch (error: Throwable) {
+            // OutOfMemoryError and other fatal synthesis failures must also
+            // leave PREBUFFERING and stop the foreground service.
             LocalTtsJobStore.saveError(applicationContext, error.message ?: "本地语音合成失败")
             session?.fail(error)
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -512,6 +592,7 @@ class LocalTtsSynthesisService : Service() {
         private const val KEY_START_OFFSET = "start_offset"
         private const val KEY_JOB_ID = "job_id"
         private const val KEY_TIMER_MINUTES = "timer_minutes"
+        private const val NO_PROGRESS_TIMEOUT_MS = 180_000L
         private val synthesisMutex = Mutex()
 
         fun start(

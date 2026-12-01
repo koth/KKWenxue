@@ -17,6 +17,18 @@
       "name": "青年说书人",
       "codes_path": "voices/青年说书人.codes.npy",
       "reference_text": "“哥们，你看看这是多少。” 杨逍指着计价器问。司机师傅憨厚的笑了笑，随即从将手伸进裤子右侧的那个小口袋，从里面摸出来一个车钥匙那么大的，小型的黑色遥控器。"
+    },
+    {
+      "speaker": "clone:chenwenqingnian-zonos3-v1",
+      "name": "沉稳青年",
+      "codes_path": "voices/沉稳青年.codes.npy",
+      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸，是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己。"
+    },
+    {
+      "speaker": "clone:liluoshuoshuren-zonos3-v1",
+      "name": "利落说书人",
+      "codes_path": "voices/利落说书人.codes.npy",
+      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸，是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己。"
     }
   ]
 }

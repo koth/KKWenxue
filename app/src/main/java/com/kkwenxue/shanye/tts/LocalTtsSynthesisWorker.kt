@@ -71,11 +71,10 @@ class LocalTtsSynthesisWorker(appContext: Context, params: WorkerParameters) : C
             withContext(Dispatchers.IO) { session?.finish() }
             withContext(Dispatchers.IO) {
                 val library = audioLibrary ?: error("本地听书库未初始化")
-                val published = library.registerLocalChapter(hydrated, chapterIndex, result.voiceKey, result.voiceName,
+                library.registerLocalChapter(hydrated, chapterIndex, result.voiceKey, result.voiceName,
                     result.audio, result.durationMs, result.cues, result.sourceRevision, result.pauseRuleRevision)
-                // Replace the temporary live checkpoint with the real artifact
-                // once the complete chapter has been published.
-                library.savePlaybackPosition(published, result.durationMs)
+                // Publishing a complete artifact is not playback. The live
+                // session's actual cue callbacks remain the resume source.
             }
             return Result.success()
         } catch (cancelled: CancellationException) {

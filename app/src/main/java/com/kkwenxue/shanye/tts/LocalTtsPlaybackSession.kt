@@ -202,13 +202,19 @@ class LocalTtsPlaybackSession internal constructor(
     ) {
         synchronized(this) {
             check(!stopped.get()) { "本地语音朗读已停止" }
+            // The service calls beginChapter for the initial chapter as well
+            // as for automatic continuation. Only a chapter that actually
+            // finished with keepActive may bypass the initial prebuffer. An
+            // end-of-chapter resume can change the index before the first take,
+            // so comparing chapter indexes here is not sufficient.
+            val continuing = continuousPlayback
             bookId = newBookId
             chapterId = newChapterId
             chapterIndex = newChapterIndex
             progressCallbacks[newChapterIndex] = newOnProgress
             playbackChapterIndex = null
             chapterStreamOriginMs = 0
-            continuousPlayback = true
+            continuousPlayback = continuing
             liveState = LocalTtsLiveState(
                 phase = LocalTtsLivePhase.SYNTHESIZING,
                 status = "正在准备下一章…",
@@ -254,6 +260,7 @@ class LocalTtsPlaybackSession internal constructor(
         if (keepActive) {
             synchronized(this) {
                 if (stopped.get()) throw CancellationException("本地语音朗读已停止")
+                continuousPlayback = true
                 liveState = liveState.copy(
                     phase = LocalTtsLivePhase.SYNTHESIZING,
                     status = "正在准备下一章…"

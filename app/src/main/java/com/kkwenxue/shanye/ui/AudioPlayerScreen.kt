@@ -55,7 +55,9 @@ private data class LocalVoiceOption(val id: String, val name: String)
 private val LocalVoiceOptions = listOf(
     LocalVoiceOption("clone-linchuan-zonos3-v1", "林川"),
     LocalVoiceOption("clone-shuoshuxiansheng-zonos3-v2", "说书先生"),
-    LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v2", "青年说书人")
+    LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v2", "青年说书人"),
+    LocalVoiceOption("clone-chenwenqingnian-zonos3-v1", "沉稳青年"),
+    LocalVoiceOption("clone-liluoshuoshuren-zonos3-v1", "利落说书人")
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -73,8 +75,18 @@ internal fun AudioPlayerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val shelfBooks = availableBooks.ifEmpty { Library.books.toList() }
-    val visible = remember(items, book?.id) {
-        items.filter { book == null || it.bookId == book.id }
+    // Audio artifacts and local realtime TTS share one book-level checkpoint.
+    // When the player is opened globally, use that checkpoint to bind the
+    // screen to the same book instead of falling back to whichever artifact
+    // happened to be imported most recently.
+    val sharedCheckpoint = book?.let { library.latestPlaybackCheckpoint(it.id) }
+        ?: library.latestPlaybackCheckpoint()
+    val checkpointBook = sharedCheckpoint?.anchor?.bookId?.let { id ->
+        shelfBooks.firstOrNull { it.id == id } ?: Library.books.firstOrNull { it.id == id }
+    }
+    val targetBook = book ?: checkpointBook
+    val visible = remember(items, targetBook?.id) {
+        items.filter { targetBook == null || it.bookId == targetBook.id }
             .sortedWith(compareBy<AudioChapter> { it.bookId }.thenBy { it.chapterIndex })
     }
     if (visible.isEmpty() && shelfBooks.isEmpty()) {
@@ -99,12 +111,16 @@ internal fun AudioPlayerScreen(
         }
         return
     }
-    val active = AudioPlayback.current?.takeIf { book == null || it.bookId == book.id }
-    val chapterEntry = book != null && initialChapterIndex != null
-    val requestedChapter = book?.chapters?.getOrNull(initialChapterIndex ?: -1)
-    var chosenId by remember(book?.id, requestedChapter?.id) { mutableStateOf<String?>(null) }
-    var followsPlayback by remember(book?.id, requestedChapter?.id) {
-        mutableStateOf(!chapterEntry || active?.chapterId == requestedChapter?.id)
+    val active = AudioPlayback.current?.takeIf { targetBook == null || it.bookId == targetBook.id }
+    val sharedResume = targetBook?.let { library.latestReadingPosition(it) }
+    val effectiveChapterIndex = sharedResume?.chapter ?: initialChapterIndex
+    val chapterEntry = targetBook != null && (initialChapterIndex != null || sharedResume != null)
+    val requestedChapter = targetBook?.chapters?.getOrNull(effectiveChapterIndex ?: -1)
+    var chosenId by remember(targetBook?.id, requestedChapter?.id) { mutableStateOf<String?>(null) }
+    var followsPlayback by remember(targetBook?.id, requestedChapter?.id) {
+        mutableStateOf(
+            sharedResume != null || !chapterEntry || active?.chapterId == requestedChapter?.id
+        )
     }
     // After entering/starting this session, follow service-owned automatic chapter changes.
     LaunchedEffect(active?.id) {
@@ -118,7 +134,7 @@ internal fun AudioPlayerScreen(
     val displayItem = visible.firstOrNull { it.id == chosenId }
         ?: if (chapterEntry) initial else active ?: library.lastPlayed(visible)
             ?: visible.firstOrNull()?.let { library.preferred(visible, it.chapterId) }
-    val displayBook = book ?: displayItem?.let { item -> Library.books.firstOrNull { it.id == item.bookId } }
+    val displayBook = targetBook ?: displayItem?.let { item -> Library.books.firstOrNull { it.id == item.bookId } }
     val localBook = displayBook ?: book
     val localLive by LocalTtsLivePlayback.state.collectAsState()
     val localLiveForBook = localLive.takeIf {
@@ -132,10 +148,13 @@ internal fun AudioPlayerScreen(
     val isActive = displayItem != null && displayItem.id == active?.id
     val isPlaying = isActive && AudioPlayback.playing
     val preparing = isActive && AudioPlayback.preparing
-    var pendingPosition by remember(displayItem?.id, isActive) {
+    var pendingPosition by remember(displayItem?.id, isActive, sharedCheckpoint?.updatedAt) {
         mutableIntStateOf(displayItem?.let {
-            if (chapterEntry && !followsPlayback && it.id != resumeArtifactId) it.positionFor(initialTextOffset)
-            else library.position(it)
+            when {
+                sharedResume?.chapter == it.chapterIndex -> library.resumePlaybackPosition(it)
+                chapterEntry && !followsPlayback && it.id != resumeArtifactId -> it.positionFor(initialTextOffset)
+                else -> library.position(it)
+            }
         } ?: 0)
     }
     var dragging by remember(displayItem?.id) { mutableStateOf<Float?>(null) }
@@ -242,6 +261,7 @@ internal fun AudioPlayerScreen(
     }
     fun importAudio() = importFile.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
     val localChapterIndex = localLive.chapterIndex.takeIf { liveBelongsToBook && it in (localBook?.chapters?.indices ?: IntRange.EMPTY) }
+        ?: sharedResume?.chapter?.takeIf { it in (localBook?.chapters?.indices ?: IntRange.EMPTY) }
         ?: initialChapterIndex
         ?: displayItem?.chapterIndex
         ?: 0
@@ -251,25 +271,36 @@ internal fun AudioPlayerScreen(
         ?: displayItem?.title
         ?: requestedChapter?.title
         ?: "选择一种朗读方式开始"
-    val localStartOffset = if (book == null && displayItem != null) {
-        displayItem.offsetAt(position) ?: 0
-    } else {
-        initialTextOffset
-    }
+    val localStartOffset = sharedResume
+        ?.takeIf { it.chapter == localChapterIndex }
+        ?.offset
+        ?: if (book == null && displayItem != null) {
+            displayItem.offsetAt(position) ?: 0
+        } else {
+            initialTextOffset
+        }
     fun synthesizeLocally() {
         val targetBook = localBook ?: return
-        val index = localChapterIndex.takeIf { it in targetBook.chapters.indices } ?: return
         if (localSynthesisActive) return
+        // Flush the regular player before comparing its checkpoint with the
+        // live one, then leave only one audio source and progress writer.
+        AudioPlayback.checkpointNow()
+        if (AudioPlayback.current != null) AudioPlayback.command(context, "pause")
+        val latest = library.latestReadingPosition(targetBook)
+        val index = latest?.chapter?.takeIf { it in targetBook.chapters.indices }
+            ?: localChapterIndex.takeIf { it in targetBook.chapters.indices }
+            ?: return
+        val startOffset = latest?.takeIf { it.chapter == index }?.offset
+            ?: localStartOffset.takeIf { index == localChapterIndex }
+            ?: 0
         AudioPlayback.error = null
         localSynthesizing = true
-        // The reader passes the current UTF-16 text offset. This is the
-        // local real-time path: restart from the current sentence, then keep
-        // synthesizing and playing subsequent sentences without rebuilding
-        // the chapter from its beginning.
+        // Cross-mode resume is anchored by chapter ID and UTF-16 text offset.
+        // Runtime safely restarts the containing sentence before continuing.
         LocalTtsSynthesisService.start(
             context, targetBook.id, index,
             voiceId = localVoiceId,
-            startOffset = localStartOffset.coerceAtLeast(0)
+            startOffset = startOffset.coerceAtLeast(0)
         )
     }
     fun stopSynthesis() {
@@ -282,6 +313,8 @@ internal fun AudioPlayerScreen(
         val targetBook = localBook ?: return
         if (index !in targetBook.chapters.indices) return
         if (localSynthesisActive) LocalTtsSynthesisService.stop(context)
+        AudioPlayback.checkpointNow()
+        if (AudioPlayback.current != null) AudioPlayback.command(context, "pause")
         AudioPlayback.error = null
         localSynthesizing = true
         LocalTtsSynthesisService.start(
@@ -295,11 +328,16 @@ internal fun AudioPlayerScreen(
         LocalTtsLivePlayback.setSpeed(value)
         chooser = null
     }
-    fun start(item: AudioChapter, offset: Int = library.position(item)) {
+    fun start(item: AudioChapter, offset: Int? = null) {
+        if (localSynthesisActive) {
+            LocalTtsSynthesisService.stop(context)
+            localSynthesizing = false
+        }
         followsPlayback = true
         chosenId = item.id
         library.select(item)
-        AudioPlayback.play(context, item, if (offset >= item.durationMs) 0 else offset)
+        val resume = offset ?: library.resumePlaybackPosition(item)
+        AudioPlayback.play(context, item, if (resume >= item.durationMs) 0 else resume)
     }
     fun seek(target: Int) {
         val item = displayItem ?: return
@@ -386,10 +424,12 @@ internal fun AudioPlayerScreen(
                 onModeSelected = { selected ->
                     when (selected) {
                         AudioWorkbenchMode.PLAYBACK -> {
+                            AudioPlayback.checkpointNow()
                             showSynthesis = false
                             workbenchMode = AudioWorkbenchMode.PLAYBACK
                         }
                         AudioWorkbenchMode.LOCAL_REALTIME -> {
+                            AudioPlayback.checkpointNow()
                             showSynthesis = false
                             workbenchMode = AudioWorkbenchMode.LOCAL_REALTIME
                         }
@@ -505,7 +545,12 @@ internal fun AudioPlayerScreen(
                     artworkArea = artworkArea,
                     artworkHeight = artworkHeight,
                     currentText = localLive.currentText ?: localBook.chapters.getOrNull(localChapterIndex)?.title,
-                    currentLabel = if (localSynthesisActive) "正在播 · 当前句" else "本地实时朗读",
+                    currentLabel = when {
+                        localSynthesisActive && liveBelongsToBook && localLive.phase == LocalTtsLivePhase.PLAYING ->
+                            "正在播 · 当前句"
+                        localSynthesisActive -> "准备中 · 尚未播放"
+                        else -> "本地实时朗读"
+                    },
                     position = localPlayedSegments,
                     duration = localTotalSegments,
                     positionLabel = if (localPlayedSegments > 0) "第${localPlayedSegments}句" else "准备中",
@@ -581,7 +626,15 @@ internal fun AudioPlayerScreen(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Glyph("audio", PlayerMuted, size = 52.dp)
-                    Text("还没有可播放的音频", Modifier.padding(top = 22.dp), fontSize = 23.sp, color = PlayerWhite)
+                    Text(
+                        if (workbenchMode == AudioWorkbenchMode.PLAYBACK && sharedResume != null) {
+                            "最新进度所在章节暂无已有音频"
+                        } else "还没有可播放的音频",
+                        Modifier.padding(top = 22.dp),
+                        fontSize = 23.sp,
+                        color = PlayerWhite,
+                        textAlign = TextAlign.Center
+                    )
                     Text(
                         "可以切换到本地实时或服务器合成。",
                         Modifier.padding(top = 12.dp),
@@ -749,7 +802,9 @@ internal fun AudioPlayerScreen(
                                 items(entries, key={ it.id }) { item ->
                                     val selected=item.id==displayItem?.id
                                     Row(Modifier.fillMaxWidth().clickable {
-                                        start(item, if (versions) item.positionFor(displayItem?.anchorAt(position) ?: 0) else library.position(item))
+                                        start(item, if (versions) {
+                                            item.positionFor(displayItem?.anchorAt(position) ?: 0)
+                                        } else null)
                                         chooser=null
                                     }.padding(vertical=17.dp), verticalAlignment=Alignment.CenterVertically) {
                                         Glyph(if (selected) "audio" else "play", if (selected) PlayerAccent else PlayerMuted, size=20.dp)

@@ -164,4 +164,37 @@ class AudioLibraryInstrumentedTest {
         }
         clean()
     }
+
+    @Test fun sharedCheckpointResumesAcrossAudioAndLocalRealtime() {
+        clean()
+        val body = book.chapters[0].text
+        val split = body.length / 2
+        val item = AudioChapter(
+            id, book.id, book.chapters[0].id, 0, book.chapters[0].title,
+            "测试音色", 6000,
+            listOf(
+                AudioCue(2000, 4000, 0, split, body.substring(0, split)),
+                AudioCue(4200, 6000, split, body.length, body.substring(split))
+            ),
+            File(context.filesDir, "unused.m4a")
+        )
+        AudioLibrary(context).use { library ->
+            library.savePlaybackPosition(item, 4321)
+            assertEquals(4321, library.latestPlaybackCheckpoint(book.id)?.mediaPositionMs)
+            assertEquals(4321, library.resumePlaybackPosition(item))
+
+            library.saveLocalPlaybackPosition(book, 0, split + 1)
+            assertEquals(
+                "local-live:${book.id}:${book.chapters[0].id}",
+                library.latestPlaybackCheckpoint(book.id)?.artifactId
+            )
+            assertEquals(item.id, library.lastPlayed(listOf(item))?.id)
+            assertEquals(4200, library.resumePlaybackPosition(item))
+
+            library.savePlaybackPosition(item, 4567)
+            assertEquals(id, library.latestPlaybackCheckpoint(book.id)?.artifactId)
+            assertEquals(4567, library.resumePlaybackPosition(item))
+        }
+        clean()
+    }
 }

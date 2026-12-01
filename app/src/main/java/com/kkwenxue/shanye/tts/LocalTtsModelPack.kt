@@ -60,6 +60,8 @@ class LocalTtsModelPack(context: Context) {
             "clone-linchuan-zonos3-v1" -> "LinChuan.codes.npy"
             "clone-shuoshuxiansheng-zonos3-v2" -> "说书先生.codes.npy"
             "clone-nianqingshuoshuren-zonos3-v2" -> "青年说书人.codes.npy"
+            "clone-chenwenqingnian-zonos3-v1" -> "沉稳青年.codes.npy"
+            "clone-liluoshuoshuren-zonos3-v1" -> "利落说书人.codes.npy"
             else -> return manifest
         }
         val assetPath = "voices/$asset"
@@ -337,6 +339,8 @@ class LocalTtsModelPack(context: Context) {
             lower == "story" -> "clone:story-zonos3-v1"
             lower == "说书先生" -> "clone:shuoshuxiansheng-zonos3-v2"
             lower == "青年说书人" -> "clone:nianqingshuoshuren-zonos3-v2"
+            lower == "沉稳青年" -> "clone:chenwenqingnian-zonos3-v1"
+            lower == "利落说书人" -> "clone:liluoshuoshuren-zonos3-v1"
             lower.contains("shuoshuren1") -> "clone:upload-53677481cc5fa643ef6413ff"
             lower.contains("shuoshuren2") -> "clone:upload-8b3a4bdcb1e3db46b0f78b89"
             else -> "clone:$stem"
@@ -345,6 +349,8 @@ class LocalTtsModelPack(context: Context) {
             lower.contains("linchuan") -> "林川"
             lower == "说书先生" -> "说书先生"
             lower == "青年说书人" -> "青年说书人"
+            lower == "沉稳青年" -> "沉稳青年"
+            lower == "利落说书人" -> "利落说书人"
             lower.contains("shuoshuren1") -> "说书人一"
             lower.contains("shuoshuren2") -> "说书人二"
             else -> stem
@@ -511,6 +517,8 @@ class LocalTtsModelPack(context: Context) {
             "LinChuan.codes.npy",
             "说书先生.codes.npy",
             "青年说书人.codes.npy",
+            "沉稳青年.codes.npy",
+            "利落说书人.codes.npy",
         )
         private const val REMOTE_BASE = "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main/gguf/"
     }

@@ -57,9 +57,17 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
     var pendingBookmark by remember { mutableStateOf<RevisionAnchor?>(null) }
     var needsAnchorRelocation by remember { mutableStateOf(false) }
     val initial=remember { startPosition ?: store.resumePosition(book) }
+    // Only evaluate the persisted-anchor warning against the book that was
+    // used to enter the reader. The mutable `book` below is replaced as
+    // online chapters are loaded and its body window changes; rechecking the
+    // anchor against each transient window makes an ordinary directory jump
+    // look like a source migration failure.
+    val initialNeedsRelocation = remember(book.id, startPosition) {
+        startPosition == null && store.needsRelocation(book)
+    }
     var chapter by remember { mutableIntStateOf(initial.chapter) }
     var jumpOffset by remember { mutableIntStateOf(initial.offset) }
-    if (needsAnchorRelocation || (startPosition == null && !relocated && store.needsRelocation(book))) {
+    if (needsAnchorRelocation || (initialNeedsRelocation && !relocated)) {
         AlertDialog(onDismissRequest=onExit, title={ Text("原文已变更，请重新定位") },
             text={
                 LazyColumn(Modifier.heightIn(max=360.dp)) {
