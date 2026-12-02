@@ -302,9 +302,15 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                     }
                                     tab=1
                                     try {
-                                        withContext(Dispatchers.IO) { repository.publish(config, key) }
+                                        if (withContext(Dispatchers.IO) { repository.contentPending(config.endpoint, key) }) {
+                                            notify("章节正文尚未缓存，已加入后台缓存；内容就绪后会自动派发")
+                                        } else try {
+                                            withContext(Dispatchers.IO) { repository.publish(config, key) }
+                                            notify("已派发 ${indices.size} 章，完成后将自动下载并导入")
+                                        } catch (pendingContent: ChapterContentUnavailable) {
+                                            notify("章节正文尚未缓存，已加入后台缓存；内容就绪后会自动派发")
+                                        }
                                     } finally { loadSaved(config) }
-                                    notify("已派发 ${indices.size} 章，完成后将自动下载并导入")
                                 }
                             }) {
                             if (busy) CircularProgressIndicator(Modifier.size(18.dp).padding(end=5.dp), strokeWidth=2.dp, color=WorkbenchPanel)
@@ -362,13 +368,13 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                         items(bookPending, key={"pending:${it.key}"}) { item ->
                             Column(Modifier.fillMaxWidth().border(1.dp, WorkbenchWhite.copy(.12f), RoundedCornerShape(14.dp)).padding(16.dp)) {
                                 Text(item.title, fontSize=15.sp, color=WorkbenchWhite)
-                                Text("派发状态待确认", Modifier.padding(top=8.dp), fontSize=12.sp, color=WorkbenchAccent)
-                                Text("使用原任务核对，不会因重试重复创建。", Modifier.padding(top=6.dp), fontSize=11.sp, color=WorkbenchMuted)
+                                Text(if (item.contentPending) "等待章节正文缓存" else "派发状态待确认", Modifier.padding(top=8.dp), fontSize=12.sp, color=WorkbenchAccent)
+                                Text(if (item.contentPending) "正文就绪后会自动派发，也可以手动立即重试。" else "使用原任务核对，不会因重试重复创建。", Modifier.padding(top=6.dp), fontSize=11.sp, color=WorkbenchMuted)
                                 item.error?.let { Text(it, Modifier.padding(top=6.dp), fontSize=11.sp, color=WorkbenchMuted, maxLines=2) }
                                 TextButton(enabled=!busy, onClick={connection?.let {config -> runAction {
                                     try { withContext(Dispatchers.IO) { repository.publish(config, item.key) } }
                                     finally { loadSaved(config) }
-                                }}}) {Text("核对派发", color=WorkbenchAccent)}
+                                }}}) {Text(if (item.contentPending) "立即重试" else "核对派发", color=WorkbenchAccent)}
                             }
                         }
                         val bookTasks = visibleTasks.filter { it.task.bookId == localBook.id }

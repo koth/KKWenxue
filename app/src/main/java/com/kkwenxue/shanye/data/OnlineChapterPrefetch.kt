@@ -49,7 +49,7 @@ internal class ChapterQueue(context: Context) : SQLiteOpenHelper(context, "onlin
                 }
             }
             db.execSQL("UPDATE jobs SET state='running',updated_at=? WHERE id=?", arrayOf<Any>(System.currentTimeMillis(),id))
-            val priority = when(scope) { "adjacent" -> 70; "range" -> 30; else -> 10 }
+            val priority = when(scope) { "synthesis" -> 90; "adjacent" -> 70; "range" -> 30; else -> 10 }
             indices.distinct().filter { it in book.chapters.indices }.forEachIndexed { order, index ->
                 val itemPriority = if(scope=="adjacent" && order==2)40 else priority
                 db.insertWithOnConflict("items", null, ContentValues().apply {
@@ -119,7 +119,22 @@ class OnlineChapterPrefetchWorker(appContext: Context, params: WorkerParameters)
                     val book=runInterruptible(Dispatchers.IO){BookDatabase(applicationContext).use{it.load(item.bookId).firstOrNull()}} ?: error("书籍已不在书架")
                     val index=book.chapters.indexOfFirst { it.id==item.chapterId }
                     require(index>=0) { "章节已从目录移除" }
-                    OnlineChapterStore(applicationContext).load(book,index,interactive=false)
+                    val store = OnlineChapterStore(applicationContext)
+                    try {
+                        store.load(book,index,interactive=false)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        // A catalog revision can advance between manifest
+                        // loading and the chapter request. Refresh once and
+                        // retry the same stable chapter instead of marking it
+                        // as a cache failure that requires user intervention.
+                        if (!isStaleManifest(error)) throw error
+                        val refreshed = store.refreshManifest(book)
+                        val refreshedIndex = refreshed.chapters.indexOfFirst { it.id == item.chapterId }
+                        require(refreshedIndex >= 0) { "目录更新后找不到原章节" }
+                        store.load(refreshed, refreshedIndex, interactive=false)
+                    }
                     if(item.scope!="adjacent")runInterruptible(Dispatchers.IO){OnlineChapterStore(applicationContext).protect(book.id,item.chapterId,sourceKey=book.catalogSourceKey.orEmpty())}
                     runInterruptible(Dispatchers.IO){ChapterQueue(applicationContext).use { it.finish(item) }}
                 } catch(cancelled: CancellationException) { throw cancelled
@@ -135,6 +150,11 @@ class OnlineChapterPrefetchWorker(appContext: Context, params: WorkerParameters)
     }
     companion object {
         private const val WORK_NAME="online-chapter-queue"
+        private fun isStaleManifest(error: Exception): Boolean {
+            val message = error.message.orEmpty()
+            return message.contains("HTTP 409") &&
+                (message.contains("目录已更新") || message.contains("目录版本已变化") || message.contains("刷新目录"))
+        }
         private fun wake(context: Context,delayMs: Long=0) {
             val work=OneTimeWorkRequestBuilder<OnlineChapterPrefetchWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())

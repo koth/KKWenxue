@@ -85,6 +85,8 @@ data class RelayResult(val bytes: Long, val sha256: String, val expiresAt: Long,
 class DirectUnavailable(message: String, cause: Throwable? = null): java.io.IOException(message, cause)
 class PackageIntegrityError(message: String): java.io.IOException(message)
 class DeliveryPending(val phase: String, val delaySeconds: Long = 15): java.io.IOException(phase)
+/** The request is durable, but one or more online chapter bodies are still being cached. */
+class ChapterContentUnavailable(message: String, cause: Throwable? = null): java.io.IOException(message, cause)
 data class RelayTask(
     val id: String, val state: String, val title: String, val bookId: String,
     val voice: String, val createdAt: Long, val progress: JSONObject, val result: RelayResult?,
@@ -357,4 +359,16 @@ object SynthesisPayload {
                 .put("voice_preset_version_id", voiceId).put("mode", "reuse").put("inline_chapters", chapters)
                 .put("export", JSONObject().put("speed", speed.toDouble()).put("pause_ms", 180).put("normalize_loudness", false))))
     }
+
+    /**
+     * Keep the same chapter identities and synthesis options while the online
+     * chapter bodies are being fetched into the verified local cache.
+     */
+    fun createPending(book: Book, indices: List<Int>, voiceId: String, voiceName: String, key: String, speed: Float = 1f): JSONObject =
+        create(book, indices, voiceId, voiceName, key, speed).apply {
+            getJSONObject("payload").getJSONObject("request").put("content_pending", true)
+        }
+
+    fun hasPendingContent(request: JSONObject): Boolean =
+        request.optJSONObject("payload")?.optJSONObject("request")?.optBoolean("content_pending", false) == true
 }

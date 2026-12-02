@@ -10,10 +10,12 @@ import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-data class PendingSynthesis(val key: String, val title: String, val error: String?, val bookId: String = "")
+data class PendingSynthesis(val key: String, val title: String, val error: String?, val bookId: String = "", val contentPending: Boolean = false)
 data class SavedSynthesis(val task: RelayTask, val importedAt: Long, val error: String?, val delivery: SynthesisDelivery? = null)
 data class SynthesisDelivery(val key: String, val endpoint: String, val taskId: String?, val state: String,
     val phase: String, val received: Long, val total: Long, val failures: Int, val nextAt: Long, val error: String?)
+
+private class PendingSynthesisInvalid(message: String): IllegalArgumentException(message)
 
 private class SynthesisDatabase(context: Context): SQLiteOpenHelper(
     context, File(context.noBackupFilesDir, "synthesis.sqlite").absolutePath, null, 2
@@ -46,7 +48,7 @@ class SynthesisRepository(context: Context) {
                     val request = runCatching { JSONObject(rows.getString(3)) }.getOrNull()
                     val metadataBookId = request?.optJSONObject("metadata")?.optString("book_id").orEmpty()
                     val payloadBookId = request?.optJSONObject("payload")?.optJSONObject("request")?.optString("book_id").orEmpty()
-                    add(PendingSynthesis(rows.getString(0), rows.getString(1), rows.getString(2), metadataBookId.ifBlank { payloadBookId }))
+                    add(PendingSynthesis(rows.getString(0), rows.getString(1), rows.getString(2), metadataBookId.ifBlank { payloadBookId }, request?.let { SynthesisPayload.hasPendingContent(it) } == true))
                 }
             }
         }
@@ -55,6 +57,11 @@ class SynthesisRepository(context: Context) {
         db.rawQuery("SELECT json,imported_at,error FROM tasks WHERE endpoint=? ORDER BY rowid DESC", arrayOf(endpoint)).use { rows ->
             buildList { while (rows.moveToNext()) add(SavedSynthesis(RelayTask.parse(JSONObject(rows.getString(0))), rows.getLong(1), rows.getString(2))) }
         }.map { it.copy(delivery = deliveryForTask(db, endpoint, it.task.id)) }.sortedByDescending { it.task.createdAt }
+    }
+    fun contentPending(endpoint: String, key: String): Boolean = database { db ->
+        db.rawQuery("SELECT request FROM outbox WHERE endpoint=? AND key=?", arrayOf(endpoint, key)).use { rows ->
+            rows.moveToFirst() && SynthesisPayload.hasPendingContent(JSONObject(rows.getString(0)))
+        }
     }
     fun deliveries(): List<SynthesisDelivery> = database { db ->
         readDeliveries(db, "SELECT * FROM deliveries WHERE state IN ('waiting','running','retry')", null)
@@ -101,10 +108,25 @@ class SynthesisRepository(context: Context) {
     }
     fun prepare(connection: RelayConnection, book: Book, indices: List<Int>, voiceId: String, voiceName: String, speed: Float = 1f): String {
         val key = UUID.randomUUID().toString()
-        val hydrated = kotlinx.coroutines.runBlocking {
-            var selectedBook=book
-            for(index in indices) selectedBook=OnlineChapterStore(context).load(selectedBook,index)
-            selectedBook
+        val hydrated = try {
+            kotlinx.coroutines.runBlocking {
+                var selectedBook=book
+                for(index in indices) selectedBook=OnlineChapterStore(context).load(selectedBook,index)
+                selectedBook
+            }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // Online catalog books may expose a manifest before their bodies
+            // have reached the verified local cache. Keep a durable request so
+            // a transient catalog miss cannot make the user's dispatch vanish.
+            if (!book.isOnlineCatalogBook) throw error
+            val pendingKey = saveRequest(connection, key, SynthesisPayload.createPending(book, indices, voiceId, voiceName, key, speed))
+            // The delivery worker can also hydrate the request. Keeping the
+            // cache enqueue best-effort means a scheduler hiccup cannot lose
+            // the durable outbox entry.
+            runCatching { OnlineChapterPrefetchWorker.enqueueRange(context, book, indices, "synthesis") }
+            return pendingKey
         }
         val request = SynthesisPayload.create(hydrated, indices, voiceId, voiceName, key, speed)
         return saveRequest(connection, key, request)
@@ -139,7 +161,7 @@ class SynthesisRepository(context: Context) {
     }
     fun publish(connection: RelayConnection, key: String): RelayTask {
         val client = SynthesisRelay(connection)
-        val request = database { db ->
+        var request = database { db ->
             db.rawQuery("SELECT request FROM outbox WHERE key=? AND endpoint=?", arrayOf(key, client.connection.endpoint)).use {
                 if (it.moveToFirst()) JSONObject(it.getString(0)) else null
             }
@@ -147,6 +169,23 @@ class SynthesisRepository(context: Context) {
         if (request == null) {
             val id = delivery(key)?.taskId ?: error("找不到待派发任务，请切回原服务器")
             return RelayTask.parse(client.status(id))
+        }
+        if (SynthesisPayload.hasPendingContent(request)) {
+            request = try {
+                hydratePendingRequest(request, key)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: PendingSynthesisInvalid) {
+                throw error
+            } catch (error: Exception) {
+                throw ChapterContentUnavailable("章节正文尚未缓存，已加入后台缓存队列", error)
+            }
+            database { db ->
+                db.update("outbox", ContentValues().apply {
+                    put("request", request.toString())
+                    putNull("error")
+                }, "key=? AND endpoint=?", arrayOf(key, client.connection.endpoint))
+            }
         }
         try {
             val task = client.submit(request)
@@ -165,6 +204,31 @@ class SynthesisRepository(context: Context) {
             database { db -> db.update("outbox", ContentValues().apply { put("error", error.message ?: "派发状态待确认") }, "key=?", arrayOf(key)) }
             throw error
         }
+    }
+
+    /** Resolve the durable chapter IDs against the current shelf and freeze bodies into the request. */
+    private fun hydratePendingRequest(request: JSONObject, key: String): JSONObject {
+        val payload = request.getJSONObject("payload")
+        val source = payload.getJSONObject("request")
+        val bookId = source.getString("book_id")
+        val book = BookDatabase(context).use { it.load(bookId).firstOrNull() }
+            ?: throw PendingSynthesisInvalid("书籍已从书架移除")
+        val chapterIds = source.getJSONArray("chapter_ids")
+        val indices = (0 until chapterIds.length()).map { n ->
+            val id = chapterIds.getString(n)
+            book.chapters.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+                ?: throw PendingSynthesisInvalid("本机缺少对应章节，请重新导入书籍")
+        }
+        val hydrated = kotlinx.coroutines.runBlocking {
+            var current = book
+            for (index in indices) current = OnlineChapterStore(context).load(current, index, interactive = false)
+            current
+        }
+        require(indices.all { hydrated.chapters[it].body.isNotBlank() }) { "章节正文未返回" }
+        val voiceId = source.getString("voice_preset_version_id")
+        val voiceName = request.optJSONObject("metadata")?.optString("voice").orEmpty().ifBlank { voiceId }
+        val speed = payload.optJSONObject("export")?.optDouble("speed", 1.0) ?: 1.0
+        return SynthesisPayload.create(hydrated, indices, voiceId, voiceName, key, speed.toFloat())
     }
     fun refresh(connection: RelayConnection, before: Long? = null): Long? {
         val client = SynthesisRelay(connection)

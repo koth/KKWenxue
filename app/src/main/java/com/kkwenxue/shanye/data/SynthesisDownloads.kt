@@ -99,6 +99,7 @@ class SynthesisDeliveryRunner(private val context: Context, private val reposito
             if (stopped() || Thread.currentThread().isInterrupted) throw error
             val failures = delivery.failures + 1
             val retryable = when (error) {
+                is ChapterContentUnavailable -> true
                 is PackageIntegrityError -> failures <= 3
                 is RelayHttpError -> error.status in setOf(408, 425, 429) || error.status >= 500
                 is IOException -> true

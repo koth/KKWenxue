@@ -469,6 +469,12 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                             Row(Modifier.fillMaxWidth().clickable { jump(index) }.padding(horizontal=28.dp,vertical=22.dp),verticalAlignment=Alignment.CenterVertically) {
                                 Text("%02d".format(index+1),fontSize=11.sp,color=if(index==chapter) Accent else colors.muted)
                                 Text(item.title,Modifier.padding(start=20.dp).weight(1f),fontFamily=Serif,fontSize=17.sp,color=if(index==chapter) Accent else colors.ink)
+                                if (book.catalogBookId != null && item.body.isBlank()) {
+                                    TextButton(onClick={
+                                        scope.launch(Dispatchers.IO){ OnlineChapterPrefetchWorker.enqueueRange(context, book, listOf(index), "range") }
+                                        toast="已加入第 ${index + 1} 章后台缓存"
+                                    }) { Text("缓存",fontSize=11.sp,color=Accent) }
+                                }
                                 if(item.id in availableChapters) Text("可听",Modifier.padding(start=8.dp),fontSize=10.sp,color=Accent)
                                 if(index==chapter) Glyph("book",Accent,size=18.dp)
                             }
