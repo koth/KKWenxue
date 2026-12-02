@@ -214,7 +214,7 @@ class LocalTtsSynthesisService : Service() {
             session = LocalTtsLivePlayback.start(
                 book.id, requestedChapter.id, chapterIndex, AudioPlayback.speed
             ) { currentIndex, offset ->
-                library.saveLocalPlaybackPosition(book, currentIndex, offset)
+                library.saveLocalPlaybackPosition(book, currentIndex, offset, jobId)
             }
             session?.status("正在加载本地语音模型…", LocalTtsLivePhase.PREPARING)
 
@@ -223,7 +223,7 @@ class LocalTtsSynthesisService : Service() {
             // live checkpoint. A fresh mode switch or an explicit chapter start
             // must use the caller's shared position exactly, including zero.
             val persistedOffset = if (recoverPending) {
-                library.localTtsResumeOffset(book.id, requestedChapter.id)
+                library.localTtsResumeOffset(book.id, requestedChapter.id, jobId)
             } else null
             val firstOffset = localTtsStartOffset(requestedStartOffset, persistedOffset, recoverPending)
             // If the last safe checkpoint is exactly at the end of a chapter,
@@ -269,12 +269,12 @@ class LocalTtsSynthesisService : Service() {
 
                 val chapterSession = session?.also {
                     it.beginChapter(hydrated.id, chapter.id, index) { currentIndex, offset ->
-                        library.saveLocalPlaybackPosition(hydrated, currentIndex, offset)
+                        library.saveLocalPlaybackPosition(hydrated, currentIndex, offset, jobId)
                     }
                 } ?: LocalTtsLivePlayback.start(
                     hydrated.id, chapter.id, index, AudioPlayback.speed
                 ) { currentIndex, offset ->
-                    library.saveLocalPlaybackPosition(hydrated, currentIndex, offset)
+                    library.saveLocalPlaybackPosition(hydrated, currentIndex, offset, jobId)
                 }.also { session = it }
                 // LocalTtsJobStore owns recovery intent. Do not turn a sentence
                 // into listened progress before AudioTrack actually starts it.

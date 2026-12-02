@@ -38,7 +38,8 @@ internal data class ListeningCheckpoint(
     val artifactId: String,
     val anchor: AudioReadingAnchor,
     val updatedAt: Long,
-    val mediaPositionMs: Int? = null
+    val mediaPositionMs: Int? = null,
+    val localJobId: String? = null
 )
 
 data class AudioChapter(
@@ -191,7 +192,7 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
         return parse(manifest, listOf(book.copy(chapters = book.chapters.mapIndexed { index, item -> if (index == chapterIndex) item.copy(body = chapter.body) else item })))
     }
 
-    /** Only the service promotes an actual playback position to the resume checkpoint. */
+    /** Persist actual playback or an explicit user seek as the shared resume checkpoint. */
     internal fun savePlaybackPosition(item: AudioChapter, position: Int) {
         val offset = position.coerceIn(0, item.durationMs)
         val edit = prefs.edit().putInt("position:${item.id}", offset)
@@ -212,7 +213,12 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
      * published. This keeps reader progress working when the screen is closed
      * or the app is backgrounded during synthesis.
      */
-    internal fun saveLocalPlaybackPosition(book: Book, chapterIndex: Int, textOffset: Int) {
+    internal fun saveLocalPlaybackPosition(
+        book: Book,
+        chapterIndex: Int,
+        textOffset: Int,
+        jobId: String? = null
+    ) {
         val chapter = book.chapters.getOrNull(chapterIndex) ?: return
         val offset = textOffset.coerceIn(0, chapter.text.length)
         val anchor = RevisionAnchor.capture(book, chapterIndex, offset)
@@ -223,6 +229,7 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
                 JSONObject().put("artifact", liveArtifact).put("chapter", chapter.id)
                     .put("offset", offset).put("revision", chapter.audioSourceRevision)
                     .put("anchor", anchor.json())
+                    .put("localJobId", jobId)
                     .put("updatedAt", System.currentTimeMillis()).toString())
             .apply()
     }
@@ -235,9 +242,10 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
      * playback position, while an interrupted live stream needs to restart the
      * current sentence and continue generating the remainder of the chapter.
      */
-    internal fun localTtsResumeOffset(bookId: String, chapterId: String): Int? =
+    internal fun localTtsResumeOffset(bookId: String, chapterId: String, jobId: String): Int? =
         latestPlaybackCheckpoint(bookId)
             ?.takeIf { it.artifactId == "local-live:$bookId:$chapterId" }
+            ?.takeIf { it.localJobId == jobId }
             ?.anchor
             ?.textOffset
             ?.coerceAtLeast(0)
@@ -435,7 +443,8 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
                         AudioReadingAnchor(bookId, value.getString("chapter"), value.getInt("offset"),
                             value.opt("revision") as? String, value.optJSONObject("anchor")?.let(::parseAnchor)),
                         value.getLong("updatedAt"),
-                        value.optInt("mediaPositionMs", -1).takeIf { it >= 0 })
+                        value.optInt("mediaPositionMs", -1).takeIf { it >= 0 },
+                        value.optString("localJobId").takeIf { it.isNotBlank() })
                 }.getOrNull()
             }
         private val importLock = Any()

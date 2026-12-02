@@ -1,6 +1,5 @@
 """Validate and publish preencoded references without loading encoder weights."""
 import base64
-import fcntl
 import io
 import json
 import time
@@ -9,7 +8,7 @@ import wave
 import numpy as np
 
 from tts.audio import atomic_bytes
-from tts.common import digest, file_digest
+from tts.common import digest, exclusive_file_lock, file_digest
 from .catalog import DomainError
 from .db import encoded, transaction
 from .voices import NARRATOR_INSTRUCTION
@@ -43,8 +42,7 @@ def publish_reference(db, settings, payload):
     preset='clone-'+identifier
     root=settings.zonos_voice_path
     root.mkdir(parents=True,exist_ok=True)
-    with (root/'.publish.lock').open('a+b') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with exclusive_file_lock(root / '.publish.lock'):
         audio_path=root/(identifier+'.wav')
         codes_path=root/(identifier+'.codes.npy')
         for path,data,checksum in [(audio_path,audio,payload['audio_sha256']),(codes_path,codes,payload['codes_sha256'])]:
@@ -54,7 +52,7 @@ def publish_reference(db, settings, payload):
             else:
                 atomic_bytes(path,data)
         manifest_path=root/'voices.json'
-        manifest=json.loads(manifest_path.read_text()) if manifest_path.exists() else {'voices':[]}
+        manifest=json.loads(manifest_path.read_text(encoding='utf-8')) if manifest_path.exists() else {'voices':[]}
         voice=dict(speaker=speaker,name=name,native_name=audio_path.name,
             audio_path=str(audio_path.relative_to(settings.audio)),audio_sha256=payload['audio_sha256'],
             codes_path=str(codes_path.relative_to(settings.audio)),codes_sha256=payload['codes_sha256'],

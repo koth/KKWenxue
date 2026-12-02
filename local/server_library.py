@@ -10,6 +10,8 @@ class ServerLibrary:
         self.transport=transport
 
     def request(self,path,body=None):
+        if not self.transport.online or not self.transport.token:
+            raise ConnectionError("远端服务器暂时不可用，本地书库仍可使用")
         connection=http.client.HTTPConnection("127.0.0.1",self.transport.port,timeout=30)
         try:
             connection.request("GET" if body is None else "POST",path,

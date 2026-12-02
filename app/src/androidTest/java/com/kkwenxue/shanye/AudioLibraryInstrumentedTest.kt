@@ -183,7 +183,14 @@ class AudioLibraryInstrumentedTest {
             assertEquals(4321, library.latestPlaybackCheckpoint(book.id)?.mediaPositionMs)
             assertEquals(4321, library.resumePlaybackPosition(item))
 
+            library.saveLocalPlaybackPosition(book, 0, split + 1, jobId = "old-job")
+            assertEquals(
+                split + 1,
+                library.localTtsResumeOffset(book.id, book.chapters[0].id, "old-job")
+            )
+            assertNull(library.localTtsResumeOffset(book.id, book.chapters[0].id, "new-job"))
             library.saveLocalPlaybackPosition(book, 0, split + 1)
+            assertNull(library.localTtsResumeOffset(book.id, book.chapters[0].id, "old-job"))
             assertEquals(
                 "local-live:${book.id}:${book.chapters[0].id}",
                 library.latestPlaybackCheckpoint(book.id)?.artifactId

@@ -28,7 +28,22 @@ export async function api<T = any>(
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = await response.json();
+  const contentType = response.headers.get("content-type") || "";
+  const raw = await response.text();
+  let data: any;
+  if (contentType.includes("application/json")) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw Error("工作台接口返回了无效数据，请重启本地工作台");
+    }
+  } else {
+    throw Error(
+      response.ok
+        ? "当前页面没有连接到本地工作台，请使用 launcher 启动"
+        : `工作台接口不可用（HTTP ${response.status}），请确认 launcher 正在运行`,
+    );
+  }
   if (!response.ok) {
     const error = new Error(
       data.error?.message ||
@@ -89,7 +104,22 @@ export async function uploadReference(
     body: form,
     headers: { "X-Local-Session": session },
   });
-  const data = await response.json();
+  const contentType = response.headers.get("content-type") || "";
+  const raw = await response.text();
+  let data: any;
+  if (contentType.includes("application/json")) {
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw Error("工作台接口返回了无效数据，请重启本地工作台");
+    }
+  } else {
+    throw Error(
+      response.ok
+        ? "当前页面没有连接到本地工作台，请使用 launcher 启动"
+        : `工作台接口不可用（HTTP ${response.status}），请确认 launcher 正在运行`,
+    );
+  }
   if (!response.ok)
     throw Error(data.error?.message || `上传失败 ${response.status}`);
   return data;

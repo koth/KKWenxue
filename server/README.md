@@ -27,12 +27,14 @@ cd web
 npm ci
 npm run build
 cd ..
-python3 -m local.launcher --open
+uv venv --python 3.11 .venv
+uv pip sync --python .venv/bin/python server/requirements-dev-lock.txt
+.venv/bin/python -m local.launcher --open
 ```
 
 页面是 `http://127.0.0.1:17861`，SSH 转发使用本地 `17860`。远程请求共享一个转发，底层 OpenSSH 共享控制连接。默认连接 `jetson@192.168.3.33`；密钥由 OpenSSH 处理，浏览器只拿短期本地会话凭据。启动器关闭不取消服务器任务。
 
-端口冲突时显式设置 `--port`、`--tunnel-port`；远端端口可用 `--remote-port` 调整。已有隧道仅在持有服务凭据且健康校验匹配时复用，不终止无关进程。服务凭据通过 SSH 从远端 `--remote-state` 读取，不写进 URL。
+端口冲突时显式设置 `--port`、`--tunnel-port`；远端端口可用 `--remote-port` 调整。已有隧道仅在持有服务凭据且健康校验匹配时复用，不终止无关进程。服务凭据通过 SSH 从远端 `--remote-state` 读取，不写进 URL。Windows 使用 `.venv/Scripts/python.exe`，Linux/macOS 使用 `.venv/bin/python`。
 
 纯本机开发可运行 `SHANYE_STATE=... SHANYE_AUDIO=... server/.venv/bin/python -m uvicorn server.app:app_factory --factory --host 127.0.0.1 --port 17860`，然后使用 `--direct --token-file /path/to/state/api-token` 启动代理。
 
@@ -86,21 +88,21 @@ systemctl --user status shanye-tts-api shanye-tts-cpu shanye-tts-gpu
 
 ## 本地书库
 
-直接运行 `python3 -m local.launcher --open`，在左侧「从服务器拉取」选择书籍。可填写 `984,986-988` 等测试章号，留空拉取服务器已经保存的全部章节（每次最多 2000 章、64 MB 原文）。GPU 服务保存的是已导入或合成过的原文，页面显示其实际章节数，目录可能不连续。原文通过现有 SSH 隧道拉取，校验章节 ID、版本和 SHA-256 后一次事务保存；重复拉取合并章节，失败保留本地原文，不自动派发合成。
+直接运行 `.venv/bin/python -m local.launcher --open`（Windows 使用 `.venv/Scripts/python.exe`），首次启动时会在空的下载书库中预置一本很短的「山页试音 · 雨后小镇」（2 章），无需先从服务器拉取书籍即可测试目录、正文预览和离线试听；已有其他本地书籍时不会重复加入示例书。在左侧「从服务器拉取」选择书籍。可填写 `984,986-988` 等测试章号，留空拉取服务器已经保存的全部章节（每次最多 2000 章、64 MB 原文）。GPU 服务保存的是已导入或合成过的原文，页面显示其实际章节数，目录可能不连续。原文通过现有 SSH 隧道拉取，校验章节 ID、版本和 SHA-256 后一次事务保存；重复拉取合并章节，失败保留本地原文，不自动派发合成。
 
 下载书库默认位于仓库 `.workbench/server-library.sqlite`，可用 `--downloads /path/to/library.sqlite` 更换。`--library /absolute/path/shanye.db` 改为可选，用于只读浏览含 `body` 正文的阅读器 SQLite（`books`、`chapters`）；下载内容与该文件分开保存，不需要复制服务端整个数据库或手工转换表结构。
 
 命令行操作：
 
 ```sh
-python3 -m local.pull_book                         # 列出服务器已有书籍和章节数
-python3 -m local.pull_book --book-id BOOK_ID       # 拉取已有章节
-python3 -m local.pull_book --book-id BOOK_ID --chapters 984-986
+.venv/bin/python -m local.pull_book                         # 列出服务器已有书籍和章节数
+.venv/bin/python -m local.pull_book --book-id BOOK_ID       # 拉取已有章节
+.venv/bin/python -m local.pull_book --book-id BOOK_ID --chapters 984-986
 ```
 
 浏览目录、搜索、范围解析和原文预览均在本机完成。开发前端 `http://127.0.0.1:5173` 已代理 `/session`、`/api` 到启动器 `17861`，启动器仍负责持有服务凭据和本地写入校验。
 
-只有提交试听/合成时才发送选中章节的原文及版本信息，服务器重新校验哈希和 UTF-16 分段，保存任务所需快照。预估在临时数据库计算，不向正式数据库导入书籍。工作台的日常书库来自本地缓存；仅在用户点击服务器拉取入口时读取服务端书目与选定原文。服务端保存任务、片段缓存、成品及其对应原文版本。
+服务器在线时，提交试听/合成才发送选中章节的原文及版本信息，服务器重新校验哈希和 UTF-16 分段，保存任务所需快照。服务器离线时，「先试听一段」会使用本机 ZONOS3 GGML CPU 引擎和 `sounds/*.codes.npy` 直接生成本地 WAV；该路径只保留内存中的离线试听任务，不支持完整章节队列、暂停/继续或 ZIP 导出。预估在临时数据库计算，不向正式数据库导入书籍。工作台的日常书库来自本地缓存；仅在用户点击服务器拉取入口时读取服务端书目与选定原文。服务端保存在线任务、片段缓存、成品及其对应原文版本。
 
 网页支持 `914,916-919`、目录勾选与标题搜索；章号与物理顺序分别保存，同号单章需明确选择，范围包含所有同号源章节。
 
@@ -115,7 +117,7 @@ python3 -m local.pull_book --book-id BOOK_ID --chapters 984-986
 
 ## 用参考音频克隆音色
 
-Web 工作台支持使用新 MP3/M4A/WAV 录音创建音色：展开「声音设置 → 用参考音频创建 ZONOS3 音色」，选择 3–30 秒干净单人录音，点击创建。逐字稿可选。首次由本机编码，随后将录音和参考码发布到服务器；新音色按文件名显示在旁白预设中，后续任务复用缓存。林川、说书先生、青年说书人和已经生成的任务继续使用原有快照。
+Web 工作台启动时会扫描项目根目录 `sounds/` 下的 MP3、WAV、M4A、FLAC、AAC。音频旁边有同名 `.codes.npy`（林川也兼容 `LinChuan.codes.npy`）时自动作为预置旁白显示；只有音频没有预编码时会显示为「未编码」并禁用，避免误提交。工作台也支持使用新 MP3/M4A/WAV/FLAC/AAC 录音创建音色：展开「声音设置 → 用参考音频创建 ZONOS3 音色」，选择 3–30 秒干净单人录音，点击创建。逐字稿可选。首次由本机编码，随后将录音和参考码发布到服务器；新音色按文件名显示在旁白预设中，后续任务复用缓存。林川、说书先生、青年说书人和已经生成的任务继续使用原有快照。
 
 本机编码器默认位于仓库 `tmp/zonos3-mini`：`build-metal/zac-encoder-cli`、`clone-models/zac-encoder.gguf`、`clone-models/ssl-teacher.gguf`。可通过 `SHANYE_ZONOS_ENCODER_ROOT` 指定该目录。编码结果按原音频 SHA-256 缓存在 `.workbench/reference-voices/`。仅当本机编码器可用、服务器支持预编码音色发布时，工作台展示上传入口；不需要 Jetson 加载 5.6 GB 的编码模型。
 

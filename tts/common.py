@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-import fcntl
+from contextlib import contextmanager
 import hashlib
 import os
 import re
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows uses msvcrt for the small local lock files.
+    fcntl = None
 
 TERMINAL = set("。！？!?…")
 CLOSERS = set("”’」』》〉）)]}】〕")
@@ -91,6 +96,36 @@ def gpu_lock_path() -> Path:
     ).expanduser()
 
 
+@contextmanager
+def exclusive_file_lock(path: Path):
+    """Hold a cross-platform exclusive lock for a small local state file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield handle
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+        else:
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield handle
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        handle.close()
+
+
 class GPULock:
     def __init__(self, path: Path | None = None):
         self.path = path or gpu_lock_path()
@@ -98,10 +133,20 @@ class GPULock:
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.handle = self.path.open("a+")
+        self.handle = self.path.open("a+b")
         try:
-            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if fcntl is not None:
+                fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+
+                self.handle.seek(0, os.SEEK_END)
+                if self.handle.tell() == 0:
+                    self.handle.write(b"\0")
+                    self.handle.flush()
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except (BlockingIOError, OSError):
             self.handle.close()
             self.handle = None
             raise RuntimeError("GPU is occupied by another executor") from None
@@ -109,7 +154,13 @@ class GPULock:
 
     def __exit__(self, *_):
         if self.handle:
-            fcntl.flock(self.handle, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(self.handle, fcntl.LOCK_UN)
+            else:
+                import msvcrt
+
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
             self.handle.close()
             self.handle = None
 

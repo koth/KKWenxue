@@ -8,7 +8,7 @@ from .catalog import DomainError
 
 def voice_manifest(settings, speaker):
     try:
-        data=json.loads((settings.zonos_voice_path/'voices.json').read_text())
+        data=json.loads((settings.zonos_voice_path/'voices.json').read_text(encoding='utf-8'))
         voice=next(v for v in data['voices'] if v['speaker']==speaker)
     except (OSError,ValueError,KeyError,StopIteration) as exc:
         raise DomainError('这个音色尚未完成 ZONOS3 预编码，请选择已发布音色',503) from exc

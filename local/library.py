@@ -18,6 +18,25 @@ from tts.common import (
 
 
 class LocalLibrary:
+    DEMO_BOOK_ID = "studio-demo"
+    DEMO_BOOK_TITLE = "山页试音 · 雨后小镇"
+    DEMO_CHAPTERS = (
+        (
+            "rain-1",
+            0,
+            1,
+            "第1章 雨后",
+            "雨停了，窗台上还留着几滴水。林舟推开书店的门，闻到旧纸张和木头的气息。\n\n老人抬起头，平静地说：“你要找的那本书，就在最里面。”",
+        ),
+        (
+            "rain-2",
+            1,
+            2,
+            "第2章 灯下",
+            "夜色慢慢落下来。街角的灯亮了，照着青石路上的浅浅水痕。\n\n他把书翻到第一页，听见屋外又响起了细雨声。",
+        ),
+    )
+
     def __init__(self, path: Path, downloads: Path | None = None):
         self.path = path.expanduser().resolve()
         self.downloads = (downloads or path).expanduser().resolve()
@@ -27,7 +46,7 @@ class LocalLibrary:
     def initialize_downloads(path):
         path = Path(path).expanduser().resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(path, timeout=10) as db:
+        with closing(sqlite3.connect(path, timeout=10)) as db, db:
             books={r[1] for r in db.execute("PRAGMA table_info(books)")}
             chapters={r[1] for r in db.execute("PRAGMA table_info(chapters)")}
             if (books and books!={"id","title"}) or (chapters and chapters!={"id","book_id","chapter_index","title","body","chapter_number"}):
@@ -40,6 +59,39 @@ class LocalLibrary:
                 CREATE INDEX IF NOT EXISTS chapters_book ON chapters(book_id,chapter_index);
             """)
         return path
+
+    @classmethod
+    def seed_demo_if_empty(cls, path):
+        """Seed a tiny offline fixture for a brand-new web workbench library."""
+        path = cls.initialize_downloads(path)
+        with closing(sqlite3.connect(path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM books LIMIT 1").fetchone():
+                db.commit()
+                return False
+            db.execute(
+                "INSERT OR IGNORE INTO books(id,title) VALUES(?,?)",
+                (cls.DEMO_BOOK_ID, cls.DEMO_BOOK_TITLE),
+            )
+            db.executemany(
+                """INSERT INTO chapters(
+                    id,book_id,chapter_index,title,body,chapter_number
+                ) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                [
+                    (
+                        chapter_id,
+                        cls.DEMO_BOOK_ID,
+                        chapter_index,
+                        title,
+                        body,
+                        chapter_number,
+                    )
+                    for chapter_id, chapter_index, chapter_number, title, body
+                    in cls.DEMO_CHAPTERS
+                ],
+            )
+            db.commit()
+        return True
 
     def import_chapters(self, book, chapters):
         """Verify the entire selection before committing; never edit the reader DB."""
@@ -57,7 +109,7 @@ class LocalLibrary:
             seen.add(row["id"])
             prepared.append((row["id"],book["id"],row["chapter_index"],row["title"],text,row["chapter_number"]))
         self.initialize_downloads(self.downloads)
-        with sqlite3.connect(self.downloads,timeout=10) as db:
+        with closing(sqlite3.connect(self.downloads,timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             for row in prepared:
                 owner=db.execute("SELECT book_id FROM chapters WHERE id=?",(row[0],)).fetchone()

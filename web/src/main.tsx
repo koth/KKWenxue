@@ -39,6 +39,29 @@ const seconds = (ms: number) =>
     .padStart(2, "0")}:${Math.floor((ms / 1000) % 60)
     .toString()
     .padStart(2, "0")}`;
+const presetIsReady = (item: any) =>
+  item?.ready !== false && item?.voice?.ready !== false;
+function presetsFromVoices(voices: any[]) {
+  return voices
+    .filter((voice) => voice?.ready !== false)
+    .map((voice) => ({
+      id: voice.preset_id || voice.id || voice.speaker,
+      name: voice.label || voice.name || voice.speaker,
+      speaker: voice.speaker,
+      instruct: "",
+      export: {
+        speed: 1,
+        pause_ms: 180,
+        format: "m4a",
+        normalize_loudness: false,
+      },
+      builtin: true,
+      confirmed: 1,
+      voice,
+      local: voice.local === true,
+      ready: voice.ready !== false,
+    }));
+}
 function Icon({ name = "book", size = 20 }: { name?: string; size?: number }) {
   const paths: Record<string, React.ReactNode> = {
     book: (
@@ -186,22 +209,55 @@ function App() {
     }
   }
   async function refresh() {
+    let localBooks: any;
     try {
-      const [h, j, b] = await Promise.all([
+      // The local catalogue must remain usable while the optional remote
+      // synthesis server is down.
+      localBooks = await api("/api/v1/books");
+      setBooks(localBooks.items);
+      if (!bookRef.current && localBooks.items.length) {
+        setBook(localBooks.items[0].id);
+        bookRef.current = localBooks.items[0].id;
+      }
+    } catch {
+      setBooks([]);
+    }
+    try {
+      const [h, j] = await Promise.all([
         api("/api/v1/health"),
         api("/api/v1/jobs"),
-        api("/api/v1/books"),
       ]);
       setHealth(h);
       setCloneReady(h.models?.voice_clone_ready ?? false);
-      setJobs(j.items);
-      setBooks(b.items);
-      setConnected(true);
-      if (!bookRef.current && b.items.length) {
-        setBook(b.items[0].id);
-        bookRef.current = b.items[0].id;
-      }
+      setJobs((previous) => {
+        const incoming = Array.isArray(j.items) ? j.items : [];
+        const incomingIds = new Set(incoming.map((item: any) => item.id));
+        // Offline jobs live only in the current launcher process.  Do not
+        // carry them across a launcher restart, otherwise the reader keeps
+        // selecting an artifact that no longer exists (or an old broken
+        // preview from a previous process).  We only retain local jobs while
+        // the launcher is proxying the remote queue.
+        if (h.remote_online === false) {
+          return incoming.sort(
+            (a: any, b: any) => (b.created || 0) - (a.created || 0),
+          );
+        }
+        const stillLocal = previous.filter(
+          (item: any) =>
+            item.id?.startsWith("local-") && !incomingIds.has(item.id),
+        );
+        return [...incoming, ...stillLocal].sort(
+          (a: any, b: any) => (b.created || 0) - (a.created || 0),
+        );
+      });
+      // The local launcher exposes a health payload even when SSH is down.
+      // Keep the badge honest: that is a usable offline mode, not a remote
+      // server connection.
+      setConnected(h.remote_online !== false);
     } catch {
+      setHealth(null);
+      setCloneReady(false);
+      setJobs([]);
       setConnected(false);
     }
   }
@@ -220,20 +276,45 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    if (!connected) return;
-    Promise.all([api("/api/v1/presets"), api("/api/v1/voices")])
-      .then(([p, v]) => {
-        setPresets(p.items);
-        setVoices(v.voices);
-        setCloneReady(v.voice_cloning);
-        setReferenceUpload(v.reference_upload === true);
-        setPreset((current) =>
-          p.items.some((item: any) => item.id === current)
-            ? current
-            : v.default_preset_id || p.items[0]?.id || "",
-        );
-      })
-      .catch(() => setConnected(false));
+    let active = true;
+    async function loadVoices() {
+      const [presetResult, voiceResult] = await Promise.allSettled([
+        api("/api/v1/presets"),
+        api("/api/v1/voices"),
+      ]);
+      if (!active) return;
+      const p =
+        presetResult.status === "fulfilled" ? presetResult.value : { items: [] };
+      const v =
+        voiceResult.status === "fulfilled"
+          ? voiceResult.value
+          : { voices: [], default_preset_id: "", voice_cloning: false };
+      const items = Array.isArray(p.items) ? p.items.slice() : [];
+      for (const fallback of presetsFromVoices(v.voices || [])) {
+        if (!items.some((item: any) => item.id === fallback.id)) {
+          items.push(fallback);
+        }
+      }
+      if (!items.length && !v.voices?.length) return;
+      setPresets(items);
+      setVoices(Array.isArray(v.voices) ? v.voices : []);
+      setCloneReady(v.voice_cloning === true);
+      setReferenceUpload(v.reference_upload === true);
+      setPreset((current) => {
+        if (items.some((item: any) => item.id === current && presetIsReady(item))) {
+          return current;
+        }
+        const preferred = v.default_preset_id;
+        if (preferred && items.some((item: any) => item.id === preferred && presetIsReady(item))) {
+          return preferred;
+        }
+        return items.find(presetIsReady)?.id || "";
+      });
+    }
+    loadVoices().catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [connected]);
   const completedKey = jobs
     .map((j) => j.chapters.map((c: any) => c.artifact_id || "").join())
@@ -293,7 +374,10 @@ function App() {
       } else if (active) setRevision(null);
     }
     load().catch((e) => {
-      if (active) setError(e.message);
+      if (active) {
+        if ((e as { status?: number }).status === 404) setArtifact("");
+        setError(e.message);
+      }
     });
     return () => {
       active = false;
@@ -330,10 +414,23 @@ function App() {
     return () => clearTimeout(timer);
   }, [book, selected.join(), preset, speed, pause, normalizeLoudness, mode, dirty]);
   const gpu = health?.workers?.gpu;
+  const localOfflineReady =
+    !connected && health?.models?.local_tts?.available === true;
+  const previewReady = connected || localOfflineReady;
   const activeSentence = manifest?.cues.find(
     (c: any) => time * 1000 >= c.start_ms && time * 1000 < c.end_ms,
   )?.sentence_index;
   const artifacts = chapterArtifacts(current, jobs);
+  const artifactIsAvailable = artifacts.some((item) => item.id === artifact);
+  useEffect(() => {
+    if (artifact && !artifactIsAvailable) setArtifact("");
+  }, [artifact, artifactIsAvailable]);
+  useEffect(() => {
+    if (!current || artifact) return;
+    const available = chapterArtifacts(current, jobs);
+    const next = available.find((item) => item.complete) || available[0];
+    if (next) setArtifact(next.id);
+  }, [current?.id, current?.current_revision, jobs, artifact]);
   function openChapter(c: Chapter) {
     setCurrent(c);
     const available = chapterArtifacts(c, jobs);
@@ -362,6 +459,9 @@ function App() {
   }
   async function uploadVoiceClone() {
     if (!referenceFile) throw Error("请选择一个参考音频文件");
+    if (!referenceUpload) {
+      throw Error("本机 ZONOS3 音色编码器尚未就绪，暂时不能处理 MP3");
+    }
     const result = await uploadReference(
       referenceFile,
       referenceText,
@@ -379,10 +479,12 @@ function App() {
         : selected.slice(0, 1)
       : selected;
     if (!chosen.length) throw Error("请先选择章节");
-    const v = await mutate(preview ? "/api/v1/previews" : "/api/v1/jobs", {
+    const request = {
       ...payload,
       chapter_ids: chosen,
-    });
+      ...(preview && localOfflineReady ? { local_only: true } : {}),
+    };
+    const v = await mutate(preview ? "/api/v1/previews" : "/api/v1/jobs", request);
     setNotice(`已提交${preview ? "试听" : "合成"} · ${v.id.slice(0, 8)}`);
     await refresh();
   }
@@ -459,7 +561,11 @@ function App() {
         <div className="header-right">
           <span className={`connection ${connected ? "online" : ""}`}>
             <i />
-            {connected ? "服务器已连接" : "正在连接服务器"}
+            {connected
+              ? "服务器已连接"
+              : health?.models?.local_tts?.available
+                ? "本地离线合成"
+                : "本地模式 · 等待服务器"}
           </span>
           <span className="header-note">让好故事，有一个好声音</span>
         </div>
@@ -479,7 +585,9 @@ function App() {
           <div>
             <b>ZONOS3-Mini</b>
             <small>
-              {gpu?.alive
+              {health?.models?.local_tts?.available && !connected
+                ? "本地 CPU 模型已就绪"
+                : gpu?.alive
                 ? gpu.model === "ready"
                   ? "模型已就绪"
                   : gpu.model === "loading"
@@ -923,8 +1031,8 @@ function App() {
               {!!builtinPresets.length && (
                 <optgroup label={`默认音色 · ${builtinPresets.length} 种`}>
                   {builtinPresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
+                    <option key={p.id} value={p.id} disabled={!presetIsReady(p)}>
+                      {p.name}{presetIsReady(p) ? "" : " · 未编码"}
                     </option>
                   ))}
                 </optgroup>
@@ -932,8 +1040,8 @@ function App() {
               {!!savedPresets.length && (
                 <optgroup label="已保存的预设与克隆音色">
                   {savedPresets.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
+                    <option key={p.id} value={p.id} disabled={!presetIsReady(p)}>
+                      {p.name}{presetIsReady(p) ? "" : " · 不可用"}
                     </option>
                   ))}
                 </optgroup>
@@ -963,18 +1071,18 @@ function App() {
               切换旁白预设后，可直接试听当前章节。
             </p>
           )}
-          {referenceUpload && <details className="clone-box">
+          <details className="clone-box">
             <summary>
               用参考音频创建 ZONOS3 音色
             </summary>
             <p className="helper">
               选择 3–30 秒干净的单人录音，支持
-              M4A/WAV/MP3。本机首次准备音色后会保存到服务器，后续合成可直接复用。逐字稿可选。
+              MP3/M4A/WAV/FLAC/AAC。本机先编码参考音色；离线时保存到本机，联网后可再发布到服务器。逐字稿可选。
             </p>
             <input
               aria-label="参考音频"
               type="file"
-              accept=".m4a,.wav,.mp3,.flac,.aac"
+              accept="audio/*,.m4a,.wav,.mp3,.flac,.aac"
               onChange={(e) => setReferenceFile(e.target.files?.[0] || null)}
             />
             <textarea
@@ -986,17 +1094,19 @@ function App() {
             />
             <button
               className="clone-upload"
-              disabled={busy || !referenceFile}
+              disabled={busy || !referenceFile || !referenceUpload}
               onClick={() => run(uploadVoiceClone)}
             >
               {busy ? "正在准备新音色…" : "使用这段 MP3 / 录音创建音色"}
             </button>
             <small>
-              {cloneReady
-                ? "首次编码可能需要几十秒，完成后即可选择章节试听。"
-                : "服务器正在准备 ZONOS3 模型；请稍后重试。"}
+              {!referenceUpload
+                ? "本机编码器未就绪；已有 sounds/*.codes.npy 的预置音色仍可直接选择。"
+                : cloneReady
+                  ? "首次编码可能需要几十秒；离线编码完成后即可直接选择章节试听。"
+                  : "服务器正在准备 ZONOS3 模型；请稍后重试。"}
             </small>
-          </details>}
+          </details>
               <p className="helper">
                 林川和年轻说书人来自预置参考录音克隆。成品语速可在下方调整。
               </p>
@@ -1097,18 +1207,25 @@ function App() {
           </div>
           <button
             className="preview-button"
-            disabled={busy || !book || dirty || (!current && !selected.length)}
+            disabled={
+              busy ||
+              !book ||
+              dirty ||
+              !previewReady ||
+              (!current && !selected.length)
+            }
             onClick={() => run(() => submit(true))}
           >
             <Icon name="play" size={17} />
-            先试听一段
+            {localOfflineReady ? "本地离线试听" : "先试听一段"}
           </button>
           <button
             className="primary"
-            disabled={busy || !selected.length || dirty}
+            disabled={busy || !connected || !selected.length || dirty}
             onClick={() => run(() => submit())}
           >
-            开始合成 <Icon name="arrow" size={18} />
+            {connected ? "开始合成" : "完整合成需服务器"}{" "}
+            {connected && <Icon name="arrow" size={18} />}
           </button>
           <button
             className="download-selected"

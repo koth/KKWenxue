@@ -95,12 +95,15 @@ def create_app(settings: Settings):
         voices: list[dict[str, Any]] = []
         voices_file = settings.zonos_voice_path / "voices.json"
         try:
-            published = json.loads(voices_file.read_text()).get("voices", [])
+            published = json.loads(voices_file.read_text(encoding="utf-8")).get("voices", [])
         except (OSError, ValueError, AttributeError):
             published = []
         for voice in published:
             relative = voice.get("codes_path")
-            if not isinstance(relative, str) or not relative.startswith("zonos3-voices/"):
+            if not isinstance(relative, str):
+                continue
+            relative = relative.replace("\\", "/")
+            if not relative.startswith("zonos3-voices/"):
                 continue
             path = settings.audio / relative
             if not path.is_file():
@@ -297,7 +300,7 @@ def create_app(settings: Settings):
     def presets(db: Any = Depends(database)):
         items = []
         try:
-            published={v['speaker'] for v in json.loads((settings.zonos_voice_path/'voices.json').read_text())['voices']}
+            published={v['speaker'] for v in json.loads((settings.zonos_voice_path/'voices.json').read_text(encoding='utf-8'))['voices']}
         except (OSError,ValueError,KeyError):
             published=set()
         for row in db.execute(

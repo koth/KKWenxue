@@ -1,5 +1,6 @@
 package com.kkwenxue.shanye
 
+import android.os.Bundle
 import android.os.SystemClock
 import android.app.NotificationManager
 import android.graphics.Bitmap
@@ -130,6 +131,27 @@ class AudioEntryInstrumentedTest {
         await("Requested chapter must have a play action") { click("播放听书") }
         await("Play must select the requested chapter and saved voice") { AudioPlayback.playing && AudioPlayback.current?.id == items[2].id }
         assertTrue("Playback should map to the current reading text, not the earlier chapter's position", AudioPlayback.position in 15000..18000)
+    }
+
+    @Test fun readerEntrySeekSurvivesRecompositionAndModeSwitches() = withPlayer { activity, library, items ->
+        render(activity, library, items, 1)
+        val item = items[1]
+        await("Reader player must show its requested chapter") { nodes(book.chapters[1].title).isNotEmpty() }
+        await("Earlier playback must pause") { !AudioPlayback.playing }
+        val slider = nodes("播放进度").first()
+        val arguments = Bundle().apply {
+            putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, 24000f)
+        }
+        // AccessibilityNodeInfo.ACTION_SET_PROGRESS (API 24).
+        assertTrue(slider.performAction(0x00000030, arguments))
+        await("Seek must become the shared resume position") {
+            library.position(item) == 24000 &&
+                library.latestPlaybackCheckpoint(book.id)?.mediaPositionMs == 24000
+        }
+        await("Seek must not jump back to the reader page") { nodes("00:24").isNotEmpty() }
+        await("Local mode should open") { click("本地实时") }
+        await("Audio mode should reopen") { click("已有音频") }
+        await("Mode switches must retain the explicit seek") { nodes("00:24").isNotEmpty() }
     }
 
     @Test fun missingReaderChapterShowsEmptyStateAndSynthesisPrefillsThatChapter() = withPlayer { activity, library, items ->

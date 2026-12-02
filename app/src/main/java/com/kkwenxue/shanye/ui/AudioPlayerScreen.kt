@@ -112,7 +112,13 @@ internal fun AudioPlayerScreen(
         return
     }
     val active = AudioPlayback.current?.takeIf { targetBook == null || it.bookId == targetBook.id }
-    val sharedResume = targetBook?.let { library.latestReadingPosition(it) }
+    var resumeAcrossModes by remember(targetBook?.id, initialChapterIndex) { mutableStateOf(false) }
+    val useSharedResume = resumeAcrossModes || shouldUseSharedListeningResume(
+        initialChapterIndex, resumeArtifactId
+    )
+    val sharedResume = if (useSharedResume) {
+        targetBook?.let { library.latestReadingPosition(it) }
+    } else null
     val effectiveChapterIndex = sharedResume?.chapter ?: initialChapterIndex
     val chapterEntry = targetBook != null && (initialChapterIndex != null || sharedResume != null)
     val requestedChapter = targetBook?.chapters?.getOrNull(effectiveChapterIndex ?: -1)
@@ -148,7 +154,7 @@ internal fun AudioPlayerScreen(
     val isActive = displayItem != null && displayItem.id == active?.id
     val isPlaying = isActive && AudioPlayback.playing
     val preparing = isActive && AudioPlayback.preparing
-    var pendingPosition by remember(displayItem?.id, isActive, sharedCheckpoint?.updatedAt) {
+    var pendingPosition by remember(displayItem?.id, isActive, sharedCheckpoint?.updatedAt, useSharedResume) {
         mutableIntStateOf(displayItem?.let {
             when {
                 sharedResume?.chapter == it.chapterIndex -> library.resumePlaybackPosition(it)
@@ -286,7 +292,7 @@ internal fun AudioPlayerScreen(
         // live one, then leave only one audio source and progress writer.
         AudioPlayback.checkpointNow()
         if (AudioPlayback.current != null) AudioPlayback.command(context, "pause")
-        val latest = library.latestReadingPosition(targetBook)
+        val latest = if (useSharedResume) library.latestReadingPosition(targetBook) else null
         val index = latest?.chapter?.takeIf { it in targetBook.chapters.indices }
             ?: localChapterIndex.takeIf { it in targetBook.chapters.indices }
             ?: return
@@ -311,6 +317,7 @@ internal fun AudioPlayerScreen(
     }
     fun synthesizeLocalChapter(index: Int) {
         val targetBook = localBook ?: return
+        resumeAcrossModes = false
         if (index !in targetBook.chapters.indices) return
         if (localSynthesisActive) LocalTtsSynthesisService.stop(context)
         AudioPlayback.checkpointNow()
@@ -329,10 +336,13 @@ internal fun AudioPlayerScreen(
         chooser = null
     }
     fun start(item: AudioChapter, offset: Int? = null) {
-        if (localSynthesisActive) {
+        if (localSynthesizing || LocalTtsLivePlayback.hasActiveSession()) {
+            // Stop local TTS even when its book differs from this screen.
+            // Otherwise two audio sources also race the global last-listened key.
             LocalTtsSynthesisService.stop(context)
             localSynthesizing = false
         }
+        resumeAcrossModes = false
         followsPlayback = true
         chosenId = item.id
         library.select(item)
@@ -343,7 +353,16 @@ internal fun AudioPlayerScreen(
         val item = displayItem ?: return
         val offset = target.coerceIn(0, item.durationMs)
         if (isActive) AudioPlayback.command(context, "seek", offset)
-        else { pendingPosition = offset; library.savePosition(item, offset) }
+        else {
+            // The seek is explicit listening navigation, including when the
+            // player was opened from a reader page. Keep the new checkpoint
+            // instead of resetting the slider to that page on recomposition.
+            followsPlayback = true
+            pendingPosition = offset
+            // An explicit seek is a resume decision too. Promote its anchor so
+            // switching to local realtime cannot resurrect the older position.
+            library.savePlaybackPosition(item, offset)
+        }
     }
     fun closePlayer() {
         // An explicit entry into an unplayed chapter is only browsing. Don't
@@ -383,6 +402,8 @@ internal fun AudioPlayerScreen(
                 workbenchMode = if (displayItem != null) AudioWorkbenchMode.PLAYBACK else AudioWorkbenchMode.LOCAL_REALTIME
             },
             onOpenLocal = {
+                AudioPlayback.checkpointNow()
+                resumeAcrossModes = true
                 showSynthesis = false
                 workbenchMode = AudioWorkbenchMode.LOCAL_REALTIME
             },
@@ -425,11 +446,13 @@ internal fun AudioPlayerScreen(
                     when (selected) {
                         AudioWorkbenchMode.PLAYBACK -> {
                             AudioPlayback.checkpointNow()
+                            resumeAcrossModes = true
                             showSynthesis = false
                             workbenchMode = AudioWorkbenchMode.PLAYBACK
                         }
                         AudioWorkbenchMode.LOCAL_REALTIME -> {
                             AudioPlayback.checkpointNow()
+                            resumeAcrossModes = true
                             showSynthesis = false
                             workbenchMode = AudioWorkbenchMode.LOCAL_REALTIME
                         }

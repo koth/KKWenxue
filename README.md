@@ -53,14 +53,18 @@ adb shell am start -n com.kkwenxue.shanye/.MainActivity
 ```sh
 cd web && npm ci && npm run build
 cd ..
-python3 -m local.launcher --open
+uv venv --python 3.11 .venv
+uv pip sync --python .venv/Scripts/python.exe server/requirements-dev-lock.txt
+.venv/Scripts/python.exe -m local.launcher --open
 ```
 
-启动后在左侧「书库 → 从服务器拉取」选择服务器已有原文的书籍，章号可留空拉取已有章节，也可只填 `984,986-988` 等测试范围。原文校验后保存到 `.workbench/server-library.sqlite`，可重复拉取补充章节；不会自动创建合成任务。无需先准备阅读器数据库。仍可用 `--library /path/to/shanye.db` 只读浏览包含 `body` 正文的阅读器 SQLite，服务器拉取内容单独保存。目录、检索和原文预览在本地完成，提交时只发送选中章节到 GPU 服务器。
+启动后本地下载书库为空时，会自动预置一本两章的「山页试音 · 雨后小镇」，可直接在网页里测试目录、正文预览和试听；已有本地书库时不会重复添加。也可以在左侧「书库 → 从服务器拉取」选择服务器已有原文的书籍，章号可留空拉取已有章节，也可只填 `984,986-988` 等测试范围。原文校验后保存到 `.workbench/server-library.sqlite`，可重复拉取补充章节；不会自动创建合成任务。无需先准备阅读器数据库。仍可用 `--library /path/to/shanye.db` 只读浏览包含 `body` 正文的阅读器 SQLite，服务器拉取内容单独保存。目录、检索和原文预览在本地完成，提交时只发送选中章节到 GPU 服务器。
 
-命令行也可以拉取：`python3 -m local.pull_book` 列出服务器书籍，`python3 -m local.pull_book --book-id BOOK_ID --chapters 984-986` 拉取指定范围；省略 `--chapters` 拉取服务器保存的已有章节。开发模式 `cd web && npm run dev` 的 `http://127.0.0.1:5173` 通过本地启动器连接服务器。
+命令行也可以拉取：`.venv/Scripts/python.exe -m local.pull_book` 列出服务器书籍，`.venv/Scripts/python.exe -m local.pull_book --book-id BOOK_ID --chapters 984-986` 拉取指定范围；省略 `--chapters` 拉取服务器保存的已有章节。开发模式 `cd web && npm run dev` 的 `http://127.0.0.1:5173` 通过本地启动器连接服务器。Linux/macOS 将 `Scripts/python.exe` 替换为 `.venv/bin/python`。
 
-正式合成使用 ZONOS3-Mini C++ CUDA 引擎，提供林川、说书先生和青年说书人音色，默认说书先生、1.0 倍速和 180ms 额外句间停顿。工作台支持上传 3–30 秒 MP3/M4A/WAV 录音创建新音色，首次在本机编码，发布后合成时复用缓存；逐字稿可选。支持试听、持久任务、暂停/继续、失败重试、同步播放、M4A/JSON/ZIP 下载；旧任务及历史音频保留可播放。
+正式合成使用 ZONOS3-Mini C++ CUDA 引擎。工作台启动时会自动扫描项目根目录 `sounds/` 下的 MP3、WAV、M4A、FLAC 和 AAC；同时存在同名 `.codes.npy` 的音频会出现在「旁白预设」中，默认仍为说书先生。没有预编码的 MP3 会显示为未编码并禁止提交，避免点选后才报错。工作台也支持上传 3–30 秒 MP3/M4A/WAV/FLAC/AAC 录音创建新音色，首次在本机编码，发布后合成时复用缓存；逐字稿可选。支持试听、持久任务、暂停/继续、失败重试、同步播放、M4A/JSON/ZIP 下载；旧任务及历史音频保留可播放。
+
+服务器离线时，工作台不会再把「先试听一段」请求转发到失效的 SSH 隧道：只要本机已有 `zonos3-cli`、`backbone-ptq.gguf`、`zac-keep2.gguf` 和 `sounds/*.codes.npy`，会自动切换到本地 GGML CPU 推理，生成一段本地 WAV 试听。离线试听限制为单章、单段预览，不创建服务器持久任务；完整章节合成仍需要服务器。模型默认查找 `tmp/zonos3-mini/ZONOS3-Mini-main/servers/ggml/gguf`，也可用 `SHANYE_LOCAL_TTS_ROOT` / `SHANYE_LOCAL_TTS_MODEL_DIR` 覆盖。
 
 重新生成 App 预置音色的 `.codes.npy` 文件时，请按 [本地 TTS 音色编码文档](docs/local-tts-voice-encoding.md) 操作。Windows 下编码器的可执行文件和 `ggml` DLL 位于不同目录，且应先将参考音频转换为 ASCII 路径的 44.1kHz 单声道 WAV。
 

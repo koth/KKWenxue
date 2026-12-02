@@ -234,13 +234,34 @@ class ProxyTests(unittest.TestCase):
     def test_workbench_starts_without_a_reader_database(self):
         path=Path(self.temp.name)/"fresh-downloads.sqlite"
         server=make_server(self.transport,0,self.proxy.dist,downloads_path=path)
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
         try:
-            self.assertEqual([],server.library.books())
+            books=server.library.books()
+            self.assertEqual(["studio-demo"],[book["id"] for book in books])
+            self.assertEqual(2,books[0]["chapters"])
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_address[1],timeout=5)
+            connection.request("GET","/api/v1/books",headers={"Host":f"127.0.0.1:{server.server_address[1]}","Connection":"close"})
+            response=connection.getresponse()
+            self.assertEqual(200,response.status)
+            self.assertEqual(["studio-demo"],[book["id"] for book in json.loads(response.read())["items"]])
+            connection.close()
+            connection=http.client.HTTPConnection("127.0.0.1",server.server_address[1],timeout=5)
+            connection.request("GET","/api/v1/books/studio-demo/chapters",headers={"Host":f"127.0.0.1:{server.server_address[1]}","Connection":"close"})
+            response=connection.getresponse()
+            self.assertEqual(200,response.status)
+            self.assertEqual(2,json.loads(response.read())["total"])
+            connection.close()
             result=server.remote_library.pull(server.library,self.book,"1")
             self.assertEqual(1,result["imported"])
-            self.assertEqual(1,server.library.books()[0]["chapters"])
+            books={book["id"]:book for book in server.library.books()}
+            self.assertEqual(2,books["studio-demo"]["chapters"])
+            self.assertEqual(1,books[self.book]["chapters"])
+            self.assertEqual(2,server.library.chapters("studio-demo")["total"])
         finally:
+            server.shutdown()
             server.server_close()
+            thread.join(timeout=3)
         with self.assertRaisesRegex(ValueError,"不能覆盖"):
             make_server(self.transport,0,self.proxy.dist,library_path=self.proxy.library.path,downloads_path=self.proxy.library.path)
 
