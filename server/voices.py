@@ -1,7 +1,7 @@
 """Published ZONOS3 voice versions shared by Android and the workbench."""
 
-DEFAULT_CLONE_ID = "shuoshuxiansheng-zonos3-v2"
-DEFAULT_VOICE_NAME = "说书先生"
+DEFAULT_CLONE_ID = "liluoshuoshuren-zonos3-v1"
+DEFAULT_VOICE_NAME = "利落说书人"
 DEFAULT_PRESET_ID = "clone-" + DEFAULT_CLONE_ID
 # Kept as a legacy identifier for old snapshots; it is no longer published
 # or returned by the capabilities endpoint.
@@ -14,6 +14,7 @@ BUILTIN_CLONE_PRESETS = (
     ("clone-linchuan-zonos3-v1", "林川", "linchuan-zonos3-v1"),
     ("clone-shuoshuxiansheng-zonos3-v2", "说书先生", "shuoshuxiansheng-zonos3-v2"),
     ("clone-nianqingshuoshuren-zonos3-v2", "青年说书人", "nianqingshuoshuren-zonos3-v2"),
+    ("clone-liluoshuoshuren-zonos3-v1", "利落说书人", "liluoshuoshuren-zonos3-v1"),
 )
 BUILTIN_PRESET_IDS: set[str] = {
     *(preset_id for preset_id, _name, _clone_id in BUILTIN_CLONE_PRESETS),
@@ -31,6 +32,8 @@ def available_voices(_settings):
              label='说书先生', description='中文男声 · 预置克隆', native_language='中文'),
         dict(preset_id='clone-nianqingshuoshuren-zonos3-v2', speaker='clone:nianqingshuoshuren-zonos3-v2',
              label='青年说书人', description='中文男声 · 预置克隆', native_language='中文'),
+        dict(preset_id='clone-liluoshuoshuren-zonos3-v1', speaker='clone:liluoshuoshuren-zonos3-v1',
+             label='利落说书人', description='中文男声 · 预置克隆', native_language='中文'),
     ]
 
 
