@@ -100,6 +100,7 @@ class LocalVoiceCatalog:
                     "codes": code if code.is_file() else None,
                     "text": text if text.is_file() else None,
                     "ready": ready,
+                    "omnivoice_ready": bool(audio.is_file() and text.is_file()),
                     "ready_reason": ready_reason,
                     "builtin": builtin,
                 }
@@ -115,6 +116,15 @@ class LocalVoiceCatalog:
             "native_language": "中文",
             "local": True,
             "ready": entry["ready"],
+            "omnivoice_ready": entry["omnivoice_ready"],
+            "engines": [
+                engine
+                for engine, available in (
+                    ("zonos3", entry["ready"]),
+                    ("omnivoice", entry["omnivoice_ready"]),
+                )
+                if available
+            ],
             "audio_filename": entry["audio"].name,
             "transcript_available": bool(entry["text"]),
         }
@@ -137,6 +147,7 @@ class LocalVoiceCatalog:
             "voice": voice,
             "local": True,
             "ready": entry["ready"],
+            "omnivoice_ready": entry["omnivoice_ready"],
         }
 
     @staticmethod

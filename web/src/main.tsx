@@ -39,7 +39,7 @@ const seconds = (ms: number) =>
     .padStart(2, "0")}:${Math.floor((ms / 1000) % 60)
     .toString()
     .padStart(2, "0")}`;
-const presetIsReady = (item: any) =>
+  const presetIsReady = (item: any) =>
   item?.ready !== false && item?.voice?.ready !== false;
 function presetsFromVoices(voices: any[]) {
   return voices
@@ -145,6 +145,10 @@ function App() {
   const [referenceUpload, setReferenceUpload] = useState(false);
   const [health, setHealth] = useState<any>(null),
     [connected, setConnected] = useState(false),
+    [serverEngine, setServerEngine] = useState("zonos3-mini-ggml-cuda"),
+    [serverEngineChoices, setServerEngineChoices] = useState<any[]>([]),
+    [selectedServerEngine, setSelectedServerEngine] = useState(""),
+    [localEngine, setLocalEngine] = useState(""),
     [jobs, setJobs] = useState<any[]>([]),
     [estimate, setEstimate] = useState<any>(null),
     [mode, setMode] = useState("reuse");
@@ -208,6 +212,18 @@ function App() {
       setWaiting(!!pending());
     }
   }
+  const localTts = health?.models?.local_tts;
+  const localEngineChoices = Object.values(localTts?.engines || {}) as any[];
+  const activeLocalEngine =
+    localEngine || localTts?.engine || localEngineChoices.find((item) => item.available)?.id || "";
+  const presetReadyForCurrentEngine = (item: any) =>
+    connected
+      ? item?.voice?.engines
+        ? item.voice.engines.includes(selectedServerEngine || serverEngine)
+        : presetIsReady(item)
+      : activeLocalEngine === "omnivoice-0.2.1-offline"
+        ? item?.omnivoice_ready === true || item?.voice?.omnivoice_ready === true
+        : presetIsReady(item);
   async function refresh() {
     let localBooks: any;
     try {
@@ -289,6 +305,18 @@ function App() {
         voiceResult.status === "fulfilled"
           ? voiceResult.value
           : { voices: [], default_preset_id: "", voice_cloning: false };
+      if (typeof v.engine === "string") setServerEngine(v.engine);
+      const engines = Array.isArray(v.engines) ? v.engines : [];
+      setServerEngineChoices(engines);
+      setSelectedServerEngine((current) => {
+        if (current && engines.some((item: any) => item.id === current && item.available !== false)) {
+          return current;
+        }
+        return engines.find((item: any) => item.id === v.engine && item.available !== false)?.id
+          || engines.find((item: any) => item.available !== false)?.id
+          || v.engine
+          || "";
+      });
       const items = Array.isArray(p.items) ? p.items.slice() : [];
       for (const fallback of presetsFromVoices(v.voices || [])) {
         if (!items.some((item: any) => item.id === fallback.id)) {
@@ -301,21 +329,28 @@ function App() {
       setCloneReady(v.voice_cloning === true);
       setReferenceUpload(v.reference_upload === true);
       setPreset((current) => {
-        if (items.some((item: any) => item.id === current && presetIsReady(item))) {
+        if (items.some((item: any) => item.id === current && presetReadyForCurrentEngine(item))) {
           return current;
         }
         const preferred = v.default_preset_id;
-        if (preferred && items.some((item: any) => item.id === preferred && presetIsReady(item))) {
+        if (preferred && items.some((item: any) => item.id === preferred && presetReadyForCurrentEngine(item))) {
           return preferred;
         }
-        return items.find(presetIsReady)?.id || "";
+        return items.find(presetReadyForCurrentEngine)?.id || "";
       });
     }
     loadVoices().catch(() => {});
     return () => {
       active = false;
     };
-  }, [connected]);
+  }, [connected, activeLocalEngine, selectedServerEngine]);
+  useEffect(() => {
+    if (connected || !localTts?.engines) return;
+    const choices = Object.values(localTts.engines) as any[];
+    if (!choices.some((item) => item.id === localEngine && item.available)) {
+      setLocalEngine(localTts.engine || choices.find((item) => item.available)?.id || "");
+    }
+  }, [connected, localTts?.engine, localTts?.engines, localEngine]);
   const completedKey = jobs
     .map((j) => j.chapters.map((c: any) => c.artifact_id || "").join())
     .join();
@@ -395,6 +430,7 @@ function App() {
     book_id: book,
     chapter_ids: selected,
     voice_preset_version_id: preset,
+    ...(connected && selectedServerEngine ? { engine: selectedServerEngine } : {}),
     export: {
       speed, pause_ms: pause, format: "m4a",
       normalize_loudness: normalizeLoudness,
@@ -412,10 +448,10 @@ function App() {
       300,
     );
     return () => clearTimeout(timer);
-  }, [book, selected.join(), preset, speed, pause, normalizeLoudness, mode, dirty]);
+  }, [book, selected.join(), preset, selectedServerEngine, speed, pause, normalizeLoudness, mode, dirty]);
   const gpu = health?.workers?.gpu;
   const localOfflineReady =
-    !connected && health?.models?.local_tts?.available === true;
+    !connected && localTts?.engines?.[activeLocalEngine]?.available === true;
   const previewReady = connected || localOfflineReady;
   const activeSentence = manifest?.cues.find(
     (c: any) => time * 1000 >= c.start_ms && time * 1000 < c.end_ms,
@@ -482,7 +518,9 @@ function App() {
     const request = {
       ...payload,
       chapter_ids: chosen,
-      ...(preview && localOfflineReady ? { local_only: true } : {}),
+      ...(preview && localOfflineReady
+        ? { local_only: true, local_engine: activeLocalEngine }
+        : {}),
     };
     const v = await mutate(preview ? "/api/v1/previews" : "/api/v1/jobs", request);
     setNotice(`已提交${preview ? "试听" : "合成"} · ${v.id.slice(0, 8)}`);
@@ -583,10 +621,12 @@ function App() {
         <div className="engine-badge">
           <Icon name="wave" size={30} />
           <div>
-            <b>ZONOS3-Mini</b>
+            <b>{connected
+              ? (selectedServerEngine || serverEngine) === "omnivoice-0.2.1-cuda" ? "OmniVoice" : "ZONOS3-Mini"
+              : (localTts?.engines?.[activeLocalEngine]?.label || "本地引擎")}</b>
             <small>
-              {health?.models?.local_tts?.available && !connected
-                ? "本地 CPU 模型已就绪"
+              {localOfflineReady
+                ? `本地 ${localTts?.engines?.[activeLocalEngine]?.device || "离线"} 模型已就绪`
                 : gpu?.alive
                 ? gpu.model === "ready"
                   ? "模型已就绪"
@@ -1021,6 +1061,39 @@ function App() {
             </span>
             <small>01</small>
           </div>
+          {!connected && localEngineChoices.length > 0 && (
+            <label className="field-label">
+              离线试听引擎
+              <select
+                aria-label="离线试听引擎"
+                value={activeLocalEngine}
+                onChange={(e) => setLocalEngine(e.target.value)}
+              >
+                {localEngineChoices.map((engine) => (
+                  <option key={engine.id} value={engine.id} disabled={!engine.available}>
+                    {engine.label}{engine.available ? ` · ${engine.device}` : " · 未就绪"}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {connected && serverEngineChoices.length > 0 && (
+            <label className="field-label">
+              本次合成引擎
+              <select
+                aria-label="本次合成引擎"
+                value={selectedServerEngine || serverEngine}
+                onChange={(e) => setSelectedServerEngine(e.target.value)}
+              >
+                {serverEngineChoices.map((engine) => (
+                  <option key={engine.id} value={engine.id} disabled={engine.available === false}>
+                    {engine.label}{engine.available === false ? " · 未就绪" : ""}
+                  </option>
+                ))}
+              </select>
+              <small>只影响本次试听或章节合成，不改变服务器默认引擎。</small>
+            </label>
+          )}
           <label className="field-label">
             旁白预设{" "}
             <select
@@ -1031,8 +1104,8 @@ function App() {
               {!!builtinPresets.length && (
                 <optgroup label={`默认音色 · ${builtinPresets.length} 种`}>
                   {builtinPresets.map((p) => (
-                    <option key={p.id} value={p.id} disabled={!presetIsReady(p)}>
-                      {p.name}{presetIsReady(p) ? "" : " · 未编码"}
+                    <option key={p.id} value={p.id} disabled={!presetReadyForCurrentEngine(p)}>
+                      {p.name}{presetReadyForCurrentEngine(p) ? "" : " · 当前引擎不可用"}
                     </option>
                   ))}
                 </optgroup>
@@ -1040,8 +1113,8 @@ function App() {
               {!!savedPresets.length && (
                 <optgroup label="已保存的预设与克隆音色">
                   {savedPresets.map((p) => (
-                    <option key={p.id} value={p.id} disabled={!presetIsReady(p)}>
-                      {p.name}{presetIsReady(p) ? "" : " · 不可用"}
+                    <option key={p.id} value={p.id} disabled={!presetReadyForCurrentEngine(p)}>
+                      {p.name}{presetReadyForCurrentEngine(p) ? "" : " · 当前引擎不可用"}
                     </option>
                   ))}
                 </optgroup>

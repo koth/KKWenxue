@@ -16,6 +16,7 @@ import re
 from collections import deque
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -31,6 +32,7 @@ from tts.common import digest, file_digest, has_spoken_content
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_ENGINE = "zonos3-mini-ggml-cpu-offline-server-v2"
+OMNIVOICE_ENGINE = "omnivoice-0.2.1-offline"
 
 
 class LocalSynthesisUnavailable(RuntimeError):
@@ -63,6 +65,8 @@ class LocalSynthesisEngine:
         self.server_process = None
         self.server_port = None
         self.server_stderr = deque(maxlen=80)
+        self.omnivoice_python = self._find_omnivoice_python()
+        self.omnivoice_model = self._find_omnivoice_model()
 
     @staticmethod
     def _first_file(candidates):
@@ -135,8 +139,63 @@ class LocalSynthesisEngine:
                 return candidate
         return candidates[0] if candidates else None
 
+    def _find_omnivoice_python(self):
+        configured = os.environ.get("SHANYE_OMNIVOICE_PYTHON")
+        candidates = [Path(configured).expanduser()] if configured else []
+        candidates.extend(
+            ROOT / relative
+            for relative in (
+                ".venv-omnivoice/Scripts/python.exe",
+                ".venv-omnivoice/bin/python",
+                "omnivoice/.venv/Scripts/python.exe",
+                "omnivoice/.venv/bin/python",
+            )
+        )
+        if os.environ.get("SHANYE_OMNIVOICE_USE_MAIN_PYTHON") == "1":
+            candidates.append(Path(sys.executable))
+        return self._first_file(candidates)
+
+    @staticmethod
+    def _omnivoice_model_ready(path):
+        return bool(
+            path
+            and (path / "config.json").is_file()
+            and (path / "model.safetensors").is_file()
+            and (path / "audio_tokenizer" / "model.safetensors").is_file()
+        )
+
+    def _find_omnivoice_model(self):
+        configured = os.environ.get("SHANYE_OMNIVOICE_MODEL_DIR")
+        candidates = [Path(configured).expanduser()] if configured else []
+        candidates.extend(
+            ROOT / relative
+            for relative in (
+                "tmp/omnivoice-model",
+                ".workbench/models/OmniVoice",
+                ".workbench/models/omnivoice",
+            )
+        )
+        cache_roots = [
+            Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser()
+            / "hub"
+            / "models--k2-fsa--OmniVoice",
+            Path(os.environ.get("HUGGINGFACE_HUB_CACHE", "")).expanduser(),
+        ]
+        for cache_root in cache_roots:
+            snapshots = cache_root / "snapshots"
+            if snapshots.is_dir():
+                candidates.extend(sorted(snapshots.iterdir(), reverse=True))
+        for candidate in candidates:
+            if self._omnivoice_model_ready(candidate):
+                return candidate.resolve()
+        return candidates[0].resolve() if candidates else None
+
     @property
     def ready(self):
+        return self.zonos_ready or self.omnivoice_ready
+
+    @property
+    def zonos_ready(self):
         return bool(
             self.server_binary
             and self.model_dir
@@ -146,16 +205,54 @@ class LocalSynthesisEngine:
         )
 
     @property
+    def omnivoice_ready(self):
+        return bool(
+            self.omnivoice_python
+            and self._omnivoice_model_ready(self.omnivoice_model)
+        )
+
+    @property
+    def default_engine(self):
+        requested = os.environ.get("SHANYE_LOCAL_TTS_ENGINE", "").strip().lower()
+        if requested in {"omnivoice", OMNIVOICE_ENGINE} and self.omnivoice_ready:
+            return OMNIVOICE_ENGINE
+        if requested in {"zonos", LOCAL_ENGINE} and self.zonos_ready:
+            return LOCAL_ENGINE
+        if self.zonos_ready:
+            return LOCAL_ENGINE
+        return OMNIVOICE_ENGINE
+
+    @property
     def status(self):
+        engines = {
+            LOCAL_ENGINE: {
+                "id": LOCAL_ENGINE,
+                "label": "ZONOS3-Mini",
+                "available": self.zonos_ready,
+                "device": "CPU",
+                "binary": str(self.server_binary) if self.server_binary else "",
+                "model_dir": str(self.model_dir) if self.model_dir else "",
+            },
+            OMNIVOICE_ENGINE: {
+                "id": OMNIVOICE_ENGINE,
+                "label": "OmniVoice",
+                "available": self.omnivoice_ready,
+                "device": os.environ.get("SHANYE_OMNIVOICE_DEVICE", "cuda:0"),
+                "python": str(self.omnivoice_python) if self.omnivoice_python else "",
+                "model_dir": str(self.omnivoice_model) if self.omnivoice_model else "",
+            },
+        }
         if self.ready:
+            available = [item["label"] for item in engines.values() if item["available"]]
             return {
                 "available": True,
-                "engine": LOCAL_ENGINE,
-                "binary": str(self.server_binary),
+                "engine": self.default_engine,
+                "engines": engines,
+                "binary": str(self.server_binary) if self.server_binary else "",
                 "cli_binary": str(self.binary) if self.binary else "",
-                "model_dir": str(self.model_dir),
-                "laci_heads": str(self.laci_heads),
-                "message": "本地 ZONOS3 CPU 推理已就绪",
+                "model_dir": str(self.model_dir) if self.model_dir else "",
+                "laci_heads": str(self.laci_heads) if self.laci_heads else "",
+                "message": "本地离线推理已就绪：" + "、".join(available),
             }
         missing = []
         if not self.server_binary:
@@ -166,13 +263,19 @@ class LocalSynthesisEngine:
             missing.append("zac-keep2.gguf")
         if not self.laci_heads:
             missing.append("中文 LACI heads")
+        omni_missing = []
+        if not self.omnivoice_python:
+            omni_missing.append("OmniVoice Python 环境")
+        if not self._omnivoice_model_ready(self.omnivoice_model):
+            omni_missing.append("OmniVoice 模型")
         return {
             "available": False,
-            "engine": LOCAL_ENGINE,
+            "engine": self.default_engine,
+            "engines": engines,
             "binary": str(self.server_binary) if self.server_binary else "",
             "cli_binary": str(self.binary) if self.binary else "",
             "model_dir": str(self.model_dir) if self.model_dir else "",
-            "message": "本地试听不可用，缺少 " + "、".join(missing),
+            "message": "本地试听不可用，缺少 " + "、".join(missing + omni_missing),
         }
 
     def _environment(self):
@@ -368,11 +471,90 @@ class LocalSynthesisEngine:
                 ) from exc
             raise RuntimeError(f"本地 ZONOS3 服务连接失败：{exc.reason}") from exc
 
-    def _unavailable(self):
+    def _generate_omnivoice_wav(self, text, entry, export):
+        if not self.omnivoice_ready:
+            self._unavailable(OMNIVOICE_ENGINE)
+        reference_text = ""
+        if entry.get("text"):
+            try:
+                reference_text = entry["text"].read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise ValueError(f"本地音色「{entry['name']}」的参考逐字稿无法读取") from exc
+        if not reference_text:
+            raise ValueError(
+                f"本地音色「{entry['name']}」缺少逐字稿；OmniVoice 离线试听需要声音旁边的同名 .txt"
+            )
+        temporary = self.output / f".omnivoice-{uuid.uuid4().hex}.wav"
+        command = [
+            str(self.omnivoice_python),
+            str(ROOT / "local" / "omnivoice_infer.py"),
+            "--model",
+            str(self.omnivoice_model),
+            "--text",
+            text,
+            "--ref-audio",
+            str(entry["audio"]),
+            "--ref-text",
+            reference_text,
+            "--output",
+            str(temporary),
+            "--device",
+            os.environ.get("SHANYE_OMNIVOICE_DEVICE", "cuda:0"),
+            "--steps",
+            os.environ.get("SHANYE_OMNIVOICE_STEPS", "32"),
+            "--speed",
+            str((export or {}).get("speed", 1.0)),
+        ]
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "HF_DATASETS_OFFLINE": "1",
+                "TOKENIZERS_PARALLELISM": "false",
+                "PYTHONUNBUFFERED": "1",
+            }
+        )
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=environment,
+                timeout=int(os.environ.get("SHANYE_OMNIVOICE_TIMEOUT", "900")),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("OmniVoice 本地试听超时；可降低试听文本或 SHANYE_OMNIVOICE_STEPS") from exc
+        finally:
+            if not temporary.is_file():
+                temporary.unlink(missing_ok=True)
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()[-2400:]
+            raise RuntimeError(f"OmniVoice 本地试听失败：{detail or '未知错误'}")
+        try:
+            return temporary.read_bytes()
+        except OSError as exc:
+            raise RuntimeError("OmniVoice 未生成有效 WAV") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _unavailable(self, engine=None):
+        engine = engine or self.default_engine
         status = self.status
+        if engine == OMNIVOICE_ENGINE:
+            raise LocalSynthesisUnavailable(
+                "OmniVoice 离线试听不可用：请准备独立 Python 环境和本地模型；"
+                "工作台离线时不会自动下载依赖或模型。"
+            )
         raise LocalSynthesisUnavailable(
             status["message"]
-            + "。请先准备本机模型：backbone-ptq.gguf、zac-keep2.gguf；"
+            + "。请先准备本机 ZONOS3 模型：backbone-ptq.gguf、zac-keep2.gguf；"
             "服务器离线时不会自动下载模型。"
         )
 
@@ -452,18 +634,28 @@ class LocalSynthesisEngine:
         return artifact
 
     def submit_preview(self, payload, key, library, voice_catalog):
-        if not self.ready:
-            self._unavailable()
         if not isinstance(payload, dict):
             raise ValueError("试听参数无效")
+        requested_engine = str(payload.get("local_engine") or self.default_engine).lower()
+        engine = (
+            OMNIVOICE_ENGINE
+            if requested_engine in {"omnivoice", OMNIVOICE_ENGINE}
+            else LOCAL_ENGINE
+        )
+        if engine == OMNIVOICE_ENGINE and not self.omnivoice_ready:
+            self._unavailable(engine)
+        if engine == LOCAL_ENGINE and not self.zonos_ready:
+            self._unavailable(engine)
         chapter_ids = payload.get("chapter_ids") or []
         if len(chapter_ids) != 1:
             raise ValueError("离线试听一次只能选择一个章节")
         voice_id = payload.get("voice_preset_version_id", "")
         entry = voice_catalog.entry(voice_id)
         if entry is None:
-            raise ValueError("服务器离线时只能试听 sounds/ 下已预编码的本地音色")
-        if not entry["ready"]:
+            raise ValueError("服务器离线时只能试听 sounds/ 下的本地音色")
+        if engine == OMNIVOICE_ENGINE and not entry.get("omnivoice_ready"):
+            raise ValueError(f"本地音色「{entry['name']}」缺少 OmniVoice 所需的参考逐字稿")
+        if engine == LOCAL_ENGINE and not entry["ready"]:
             raise ValueError(f"本地音色「{entry['name']}」{entry['ready_reason']}")
         with self.lock:
             for existing in self.jobs.values():
@@ -490,17 +682,18 @@ class LocalSynthesisEngine:
             "request": payload,
             "config": {
                 "preset_name": entry["name"],
-                "engine": LOCAL_ENGINE,
+                "engine": engine,
                 "speaker": entry["speaker"],
                 "export": payload.get("export") or {},
             },
             "counts": {"total": 1, "completed": 0, "failed": 0, "skipped": 0, "reused": 0},
             "chapters": [chapter_ref],
             "errors": [],
-            "events": [{"seq": 1, "created": now, "event": "accepted", "data": {"engine": LOCAL_ENGINE}}],
+            "events": [{"seq": 1, "created": now, "event": "accepted", "data": {"engine": engine}}],
             "_idempotency_key": key,
             "_chapter": chapter,
             "_entry": entry,
+            "_engine": engine,
             "_process": None,
         }
         with self.lock:
@@ -530,11 +723,18 @@ class LocalSynthesisEngine:
         temporary = self.output / f".{artifact_id}.wav"
         audio = self.output / f"{artifact_id}.wav"
         try:
-            generated = self._generate_wav(
-                text,
-                entry,
-                int(digest(job_id)[:8], 16),
-            )
+            if job["_engine"] == OMNIVOICE_ENGINE:
+                generated = self._generate_omnivoice_wav(
+                    text,
+                    entry,
+                    job["request"].get("export") or {},
+                )
+            else:
+                generated = self._generate_wav(
+                    text,
+                    entry,
+                    int(digest(job_id)[:8], 16),
+                )
             temporary.write_bytes(generated)
             with wave.open(str(temporary), "rb") as wav:
                 sample_rate = wav.getframerate()
@@ -631,7 +831,7 @@ class LocalSynthesisEngine:
             "profile": {
                 "speaker": job["_entry"]["speaker"],
                 "preset_name": job["_entry"]["name"],
-                "engine": LOCAL_ENGINE,
+                "engine": job["_engine"],
             },
             "export": job["request"].get("export") or {},
             "audio_file": audio.name,
@@ -675,4 +875,3 @@ class LocalSynthesisEngine:
             if operation == "resume":
                 raise ValueError("离线试听不支持继续")
             raise ValueError("本地试听任务不支持此操作")
-

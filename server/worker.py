@@ -24,7 +24,8 @@ from tts.common import (
 from tts.audio import write_flac
 from .artifacts import export_chapter, build_bundle, expire_bundles
 from .catalog import DomainError
-from .config import ENGINE, Settings
+from .config import ENGINE, OMNIVOICE_ENGINE, Settings
+from .omnivoice_runtime import OmniVoiceEngine
 from .zonos_runtime import ZonosEngine, generation_seed
 from .cosy_runtime import enable_decoder_only, load_cosyvoice
 from .db import connect, transaction, encoded, event, initialize
@@ -180,12 +181,35 @@ class Worker:
             "model": "unloaded" if role == "gpu" else "not-applicable",
             "gpu": "unknown",
         }
-        self.engine = engine or ZonosEngine(settings, self.status)
+        if engine is not None:
+            self.engine = engine
+            self.engine_id = None
+        elif role == "gpu" and settings.active_engine == OMNIVOICE_ENGINE:
+            self.engine = OmniVoiceEngine(settings, self.status)
+            self.engine_id = OMNIVOICE_ENGINE
+        else:
+            self.engine = ZonosEngine(settings, self.status)
+            self.engine_id = ENGINE
         self.job = None
         self.streak = 0
         self.verified_jobs = set()
         self.stopping = threading.Event()
         self.heartbeat_stop = threading.Event()
+
+    def _engine_for(self, engine_id):
+        if self.engine_id is None or self.engine_id == engine_id:
+            return self.engine
+        if engine_id not in (ENGINE, OMNIVOICE_ENGINE):
+            raise ValueError(f"不支持的合成引擎: {engine_id}")
+        if hasattr(self.engine, "close"):
+            self.engine.close()
+        self.engine = (
+            OmniVoiceEngine(self.settings, self.status)
+            if engine_id == OMNIVOICE_ENGINE
+            else ZonosEngine(self.settings, self.status)
+        )
+        self.engine_id = engine_id
+        return self.engine
 
     def pulse(self):
         with closing(connect(self.settings)) as db:
@@ -269,7 +293,7 @@ class Worker:
             number = count + 1
             config = json.loads(job["config_json"])["generation"]
             part["attempt_number"] = number
-            seed = generation_seed(part, config) if config.get("engine") == ENGINE else (
+            seed = generation_seed(part, config) if config.get("engine") in (ENGINE, OMNIVOICE_ENGINE) else (
                 config["seed"] + part["chapter_index"] * 100000 + part["segment_index"]
             )
             db.execute(
@@ -426,6 +450,7 @@ class Worker:
 
     def gpu_unit(self, db, job):
         config = json.loads(job["config_json"])["generation"]
+        engine = self._engine_for(config.get("engine"))
         retry_round = db.execute(
             """WITH RECURSIVE lineage(id,parent_job_id) AS (
             SELECT id,parent_job_id FROM jobs WHERE id=? UNION ALL
@@ -483,7 +508,7 @@ class Worker:
             packages = {
                 p: importlib.metadata.version(p) for p in ("numpy", "soundfile")
             }
-            if isinstance(self.engine, CudaEngine):
+            if isinstance(engine, CudaEngine):
                 packages.update(
                     {
                         p: importlib.metadata.version(p)
@@ -492,14 +517,14 @@ class Worker:
                 )
             runtime = {
                 "batch_size": len(pending),
-                "engine": type(self.engine).__name__,
+                "engine": type(engine).__name__,
                 "packages": packages,
                 "retry_round": retry_round,
             }
             numbers = [self.begin_attempt(db, job, part, runtime) for part in pending]
             started = time.monotonic()
             try:
-                results = self.engine.generate(pending, config)
+                results = engine.generate(pending, config)
                 if len(results) != len(pending):
                     raise ValueError("Model result count mismatch")
             except Exception as exc:

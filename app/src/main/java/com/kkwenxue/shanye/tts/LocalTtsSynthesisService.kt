@@ -63,6 +63,17 @@ class LocalTtsSynthesisService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_PAUSE -> {
+                pauseRequested = true
+                LocalTtsLivePlayback.pauseActive()
+                publishMediaState(LocalTtsLivePlayback.state.value)
+            }
+            ACTION_RESUME -> {
+                pauseRequested = false
+                startForegroundNow()
+                LocalTtsLivePlayback.resumeActive()
+                publishMediaState(LocalTtsLivePlayback.state.value)
+            }
             ACTION_STOP -> {
                 // An explicit stop is a user decision. Keep generated
                 // segments for a later manual retry, but do not auto-resume
@@ -73,6 +84,7 @@ class LocalTtsSynthesisService : Service() {
             }
             ACTION_TIMER -> configureSleepTimer(intent.getIntExtra(KEY_TIMER_MINUTES, 0))
             ACTION_START -> {
+                pauseRequested = false
                 val bookId = intent.getStringExtra(KEY_BOOK_ID)
                 val chapterIndex = intent.getIntExtra(KEY_CHAPTER_INDEX, -1)
                 val voiceId = intent.getStringExtra(KEY_VOICE_ID) ?: LocalTtsRuntime.DEFAULT_VOICE_ID
@@ -131,12 +143,23 @@ class LocalTtsSynthesisService : Service() {
         super.onCreate()
         mediaSession = MediaSession(this, "山页本地朗读").apply {
             setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    pauseRequested = false
+                    LocalTtsLivePlayback.resumeActive()
+                }
+
+                override fun onPause() {
+                    pauseRequested = true
+                    LocalTtsLivePlayback.pauseActive()
+                }
+
                 override fun onStop() {
                     LocalTtsJobStore.clear(applicationContext)
                     stopSynthesis()
                     stopSelf()
                 }
             })
+            setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
             isActive = true
         }
         mediaStateJob = scope.launch {
@@ -146,7 +169,10 @@ class LocalTtsSynthesisService : Service() {
 
     private fun startForegroundNow() {
         createChannel()
-        val notification = notification("正在准备本地语音…")
+        val notification = notification(
+            "正在准备本地语音…",
+            paused = LocalTtsLivePlayback.state.value.paused,
+        )
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {
@@ -216,6 +242,7 @@ class LocalTtsSynthesisService : Service() {
             ) { currentIndex, offset ->
                 library.saveLocalPlaybackPosition(book, currentIndex, offset, jobId)
             }
+            if (pauseRequested) LocalTtsLivePlayback.pauseActive()
             session?.status("正在加载本地语音模型…", LocalTtsLivePhase.PREPARING)
 
             withContext(Dispatchers.IO) { localRuntime.prepare() }
@@ -423,10 +450,11 @@ class LocalTtsSynthesisService : Service() {
             LocalTtsLivePhase.SYNTHESIZING,
             LocalTtsLivePhase.PLAYING
         )
-        val playbackState = when (phase) {
-            LocalTtsLivePhase.PLAYING -> PlaybackState.STATE_PLAYING
-            LocalTtsLivePhase.COMPLETED -> PlaybackState.STATE_STOPPED
-            LocalTtsLivePhase.FAILED, LocalTtsLivePhase.STOPPED -> PlaybackState.STATE_ERROR
+        val playbackState = when {
+            state.paused && active -> PlaybackState.STATE_PAUSED
+            phase == LocalTtsLivePhase.PLAYING -> PlaybackState.STATE_PLAYING
+            phase == LocalTtsLivePhase.COMPLETED -> PlaybackState.STATE_STOPPED
+            phase == LocalTtsLivePhase.FAILED || phase == LocalTtsLivePhase.STOPPED -> PlaybackState.STATE_ERROR
             else -> PlaybackState.STATE_BUFFERING
         }
         session.setMetadata(
@@ -438,17 +466,19 @@ class LocalTtsSynthesisService : Service() {
         )
         session.setPlaybackState(
             PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_STOP)
-                .setState(playbackState, state.playedPositionMs.toLong(), if (phase == LocalTtsLivePhase.PLAYING) AudioPlayback.speed else 0f)
+                .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP)
+                .setState(playbackState, state.playedPositionMs.toLong(), if (phase == LocalTtsLivePhase.PLAYING && !state.paused) AudioPlayback.speed else 0f)
                 .build()
         )
         getSystemService(NotificationManager::class.java).notify(
             NOTIFICATION_ID,
-            notification(statusOverride ?: state.status.ifBlank { "正在合成并播放当前章节" }, active)
+            notification(statusOverride ?: state.status.ifBlank { "正在合成并播放当前章节" }, active, state.paused)
         )
     }
 
     private fun stopSynthesis() {
+        pauseRequested = false
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         sleepAtElapsed = 0L
@@ -537,7 +567,7 @@ class LocalTtsSynthesisService : Service() {
         }
     }
 
-    private fun notification(text: String = "正在合成并播放当前章节", active: Boolean = true): Notification {
+    private fun notification(text: String = "正在合成并播放当前章节", active: Boolean = true, paused: Boolean = false): Notification {
         val open = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -546,6 +576,11 @@ class LocalTtsSynthesisService : Service() {
         )
         val stop = PendingIntent.getService(
             this, 1, Intent(this, LocalTtsSynthesisService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val toggle = PendingIntent.getService(
+            this, 2, Intent(this, LocalTtsSynthesisService::class.java)
+                .setAction(if (paused) ACTION_RESUME else ACTION_PAUSE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return Notification.Builder(this, CHANNEL)
@@ -558,8 +593,13 @@ class LocalTtsSynthesisService : Service() {
             .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_TRANSPORT)
+            .addAction(Notification.Action.Builder(
+                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (paused) "播放" else "暂停",
+                toggle,
+            ).build())
             .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "停止", stop).build())
-            .setStyle(mediaSession?.let { Notification.MediaStyle().setMediaSession(it.sessionToken).setShowActionsInCompactView(0) })
+            .setStyle(mediaSession?.let { Notification.MediaStyle().setMediaSession(it.sessionToken).setShowActionsInCompactView(0, 1) })
             .build()
     }
 
@@ -585,6 +625,8 @@ class LocalTtsSynthesisService : Service() {
         private const val NOTIFICATION_ID = 301
         private const val ACTION_START = "com.kkwenxue.shanye.tts.START"
         private const val ACTION_STOP = "com.kkwenxue.shanye.tts.STOP"
+        private const val ACTION_PAUSE = "com.kkwenxue.shanye.tts.PAUSE"
+        private const val ACTION_RESUME = "com.kkwenxue.shanye.tts.RESUME"
         private const val ACTION_TIMER = "com.kkwenxue.shanye.tts.TIMER"
         private const val KEY_BOOK_ID = "book_id"
         private const val KEY_CHAPTER_INDEX = "chapter_index"
@@ -594,6 +636,7 @@ class LocalTtsSynthesisService : Service() {
         private const val KEY_TIMER_MINUTES = "timer_minutes"
         private const val NO_PROGRESS_TIMEOUT_MS = 180_000L
         private val synthesisMutex = Mutex()
+        @Volatile private var pauseRequested = false
 
         fun start(
             context: Context,
@@ -634,6 +677,14 @@ class LocalTtsSynthesisService : Service() {
             // AudioTrack/wake-lock resources even if the action delivery is
             // delayed by the system.
             context.stopService(intent)
+        }
+
+        fun pause(context: Context) {
+            context.startService(Intent(context, LocalTtsSynthesisService::class.java).setAction(ACTION_PAUSE))
+        }
+
+        fun resume(context: Context) {
+            context.startForegroundService(Intent(context, LocalTtsSynthesisService::class.java).setAction(ACTION_RESUME))
         }
 
         fun setSleepTimer(context: Context, minutes: Int) {

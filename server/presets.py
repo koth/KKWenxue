@@ -5,7 +5,8 @@ import time
 import uuid
 
 from .catalog import DomainError
-from .config import ENGINE, MODEL, REVISION, NORMALIZATION, SEGMENTATION
+from .config import (ENGINE, MODEL, REVISION, NORMALIZATION, SEGMENTATION,
+                     OMNIVOICE_ENGINE, OMNIVOICE_MODEL, OMNIVOICE_REVISION)
 from .db import encoded
 from .voices import available_voices, DEFAULT_PRESET_ID, NARRATOR_INSTRUCTION, is_clone_speaker
 from .zonos_runtime import SPEECH_PLAN, VERIFICATION, INFERENCE_REVISION
@@ -14,12 +15,20 @@ from .narration import VERSION as NARRATION_VERSION
 
 
 def capabilities(settings):
-    return dict(engine=ENGINE,model=MODEL,revision=REVISION,
+    engine=settings.active_engine
+    omnivoice = engine == OMNIVOICE_ENGINE
+    engines = [
+        dict(id=ENGINE,label='ZONOS3-Mini',available=settings.zonos_ready),
+        dict(id=OMNIVOICE_ENGINE,label='OmniVoice',available=settings.omnivoice_ready),
+    ]
+    return dict(engine=engine,model=OMNIVOICE_MODEL if omnivoice else MODEL,
+        revision=OMNIVOICE_REVISION if omnivoice else REVISION,
+        engines=engines,
         voices=available_voices(settings),default_preset_id=DEFAULT_PRESET_ID,
         languages=['Chinese'],instruction=False,voice_cloning=True,
         reference_upload=False,reference_text_required=False,preencoded_upload=True,
         speech_verification=VERIFICATION if settings.speech_verify else None,
-        voice_clone_model=str(settings.zonos_model_path),voice_design=False,
+        voice_clone_model=str(settings.omnivoice_model_path if omnivoice else settings.zonos_model_path),voice_design=False,
         source='published-preencoded-voices',speed_range=[.75,1.5],pause_ms_range=[0,2000])
 
 
@@ -55,7 +64,7 @@ def validate_export(value):
 
 def create_preset(db, settings, name, speaker, instruct, export):
     if not is_clone_speaker(speaker):
-        raise DomainError("请选择已发布的 ZONOS3 音色", details={"field": "speaker"})
+        raise DomainError("请选择已发布的克隆音色", details={"field": "speaker"})
     if (
         not name.strip()
         or len(name) > 100
@@ -63,7 +72,7 @@ def create_preset(db, settings, name, speaker, instruct, export):
         or len(instruct) > 2000
     ):
         raise DomainError("名称须为 1–100 字符，指令须为 1–2000 字符")
-    voice_manifest(settings, speaker)
+    voice_manifest(settings, speaker, require_codes=settings.active_engine == ENGINE)
     identifier = uuid.uuid4().hex
     db.execute(
         "INSERT INTO presets VALUES (?,?,?,?,?,?,0)",
@@ -79,24 +88,39 @@ def create_preset(db, settings, name, speaker, instruct, export):
     return identifier
 
 
-def snapshot(db, settings, preset_id, export):
+def snapshot(db, settings, preset_id, export, engine=None):
     row=db.execute('SELECT * FROM presets WHERE id=?',(preset_id,)).fetchone()
     if not row:
         raise DomainError('预设版本不存在',details={'field':'voice_preset_version_id'})
-    if not settings.zonos_ready:
-        raise DomainError('服务器尚未安装完整的 ZONOS3 原生引擎和模型',503)
-    voice=voice_manifest(settings,row['speaker'])
+    selected_engine = engine or settings.active_engine
+    if selected_engine not in (ENGINE, OMNIVOICE_ENGINE):
+        raise DomainError('不支持的合成引擎', details={'field': 'engine'})
+    if selected_engine == ENGINE:
+        if not settings.zonos_ready:
+            raise DomainError('服务器尚未安装完整的 ZONOS3 原生引擎和模型',503)
+        voice=voice_manifest(settings,row['speaker'])
+        generation=dict(engine=ENGINE,model=MODEL,revision=REVISION,
+            speaker=row['speaker'],voice_name=voice.get('name',row['name']),language='Chinese',inference_mode='reference-codes',
+            inference_revision=INFERENCE_REVISION,speech_plan=SPEECH_PLAN,
+            verification=VERIFICATION if settings.speech_verify else None,
+            style_source='reference-audio',text_frontend=True,seed=42,dtype='gguf-ptq',
+            temperature=.75,top_p=.69,top_k=80,laci=True,short_text='auto',
+            native_voice_name=voice['native_name'],reference_codes_path=voice['codes_path'],
+            reference_codes_sha256=voice['codes_sha256'],
+            ref_audio_sha256=voice['audio_sha256'],ref_audio_path=voice['audio_path'],
+            ref_text=voice.get('transcript',''),normalization=NORMALIZATION,segmentation=SEGMENTATION)
+    else:
+        if not settings.omnivoice_ready:
+            raise DomainError('服务器尚未安装完整的 OmniVoice Python 环境和模型',503)
+        voice=voice_manifest(settings,row['speaker'],require_codes=False)
+        generation=dict(engine=OMNIVOICE_ENGINE,model=OMNIVOICE_MODEL,revision=OMNIVOICE_REVISION,
+            speaker=row['speaker'],voice_name=voice.get('name',row['name']),language='Chinese',inference_mode='voice-clone-prompt',
+            inference_revision=OMNIVOICE_REVISION,verification=VERIFICATION if settings.speech_verify else None,
+            style_source='reference-audio',text_frontend=True,seed=42,dtype='float16',
+            steps=settings.omnivoice_steps,batch_size=settings.omnivoice_batch_size,
+            speed=1.0,ref_audio_sha256=voice['audio_sha256'],ref_audio_path=voice['audio_path'],
+            ref_text=voice.get('transcript',''),normalization=NORMALIZATION,segmentation=SEGMENTATION)
     clone_id=row['speaker'][6:] if row['speaker'].startswith('clone:') else None
-    generation=dict(engine=ENGINE,model=MODEL,revision=REVISION,
-        speaker=row['speaker'],voice_name=voice.get('name',row['name']),language='Chinese',inference_mode='reference-codes',
-        inference_revision=INFERENCE_REVISION,speech_plan=SPEECH_PLAN,
-        verification=VERIFICATION if settings.speech_verify else None,
-        style_source='reference-audio',text_frontend=True,seed=42,dtype='gguf-ptq',
-        temperature=.75,top_p=.69,top_k=80,laci=True,short_text='auto',
-        native_voice_name=voice['native_name'],reference_codes_path=voice['codes_path'],
-        reference_codes_sha256=voice['codes_sha256'],
-        ref_audio_sha256=voice['audio_sha256'],ref_audio_path=voice['audio_path'],
-        ref_text=voice.get('transcript',''),normalization=NORMALIZATION,segmentation=SEGMENTATION)
     if clone_id:generation['voice_clone_ref_id']=clone_id
     return dict(voice_preset_version_id=row['id'],preset_name=row['name'],generation=generation,
         narration=dict(version=NARRATION_VERSION,titles={}),

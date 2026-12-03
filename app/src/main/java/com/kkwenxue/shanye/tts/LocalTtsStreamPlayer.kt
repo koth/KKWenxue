@@ -31,6 +31,8 @@ class LocalTtsStreamPlayer(
     private var consumerFinished = false
     private var closed = false
     private var failure: Throwable? = null
+    private var paused = false
+    private var started = false
     private var generatedSpeechSegments = 0
     private var queuedSpeechSegments = 0
     private var prebufferReady = false
@@ -73,6 +75,24 @@ class LocalTtsStreamPlayer(
         synchronized(lock) {
             speed = value.coerceIn(0.5f, 2f)
             track?.let { applyPlaybackParams(it, speed) }
+        }
+    }
+
+    fun pause() {
+        synchronized(lock) {
+            if (closed) return
+            paused = true
+            track?.pause()
+            lock.notifyAll()
+        }
+    }
+
+    fun resume() {
+        synchronized(lock) {
+            if (closed) return
+            paused = false
+            if (started) track?.play()
+            lock.notifyAll()
         }
     }
 
@@ -129,7 +149,6 @@ class LocalTtsStreamPlayer(
                 applyPlaybackParams(output, speed)
                 lock.notifyAll()
             }
-            var started = false
             while (true) {
                 var item: QueuedSegment? = null
                 var positionMs = 0
@@ -140,10 +159,11 @@ class LocalTtsStreamPlayer(
                     if (queue.isEmpty() && producerFinished) {
                         done = true
                     } else {
-                        while (!closed && !started && !producerFinished &&
+                        while (!closed && (!started || paused) && !producerFinished &&
                             (queuedSamples < PREBUFFER_SAMPLES || !prebufferReady)) {
                             lock.wait()
                         }
+                        while (!closed && paused) lock.wait()
                         if (closed) return
                         if (queue.isEmpty() && producerFinished) {
                             done = true
@@ -190,20 +210,32 @@ class LocalTtsStreamPlayer(
     private fun writeBlocking(output: AudioTrack, pcm: ByteArray) {
         var offset = 0
         while (offset < pcm.size) {
-            val written = output.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+            synchronized(lock) {
+                while (!closed && paused) lock.wait()
+                if (closed) return
+            }
+            val length = minOf(4096, pcm.size - offset)
+            val written = output.write(pcm, offset, length, AudioTrack.WRITE_BLOCKING)
             if (written <= 0) throw IllegalStateException("本地音频播放失败（AudioTrack=$written）")
             offset += written
         }
     }
 
     private fun waitForDrain(output: AudioTrack) {
-        val deadline = System.nanoTime() + FINISH_TIMEOUT_MS * 1_000_000L
+        var deadline = System.nanoTime() + FINISH_TIMEOUT_MS * 1_000_000L
         while (System.nanoTime() < deadline) {
             val head = output.playbackHeadPosition.toLong() and 0xffffffffL
+            var pausedWhileDraining = false
             synchronized(lock) {
                 if (closed) return
-                if (head >= playedSamples) return
+                if (paused) {
+                    deadline = System.nanoTime() + FINISH_TIMEOUT_MS * 1_000_000L
+                    lock.wait(100)
+                    pausedWhileDraining = true
+                }
+                if (!pausedWhileDraining && head >= playedSamples) return
             }
+            if (pausedWhileDraining) continue
             Thread.sleep(40)
         }
         throw IllegalStateException("本地语音播放排空超时")

@@ -3,11 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "Zyphra/ZONOS3-Mini"
 REVISION = "2921b8821772b0bd10a04456863d21abf9d2f283"
 ENGINE = "zonos3-mini-ggml-cuda"
+OMNIVOICE_ENGINE = "omnivoice-0.2.1-cuda"
+OMNIVOICE_MODEL = "k2-fsa/OmniVoice"
+OMNIVOICE_REVISION = "omnivoice-resident-batch-v1"
 NORMALIZATION = "reader-canonical+OpenCC-t2s-v1"
 SEGMENTATION = "reader-sentence-bounded160-v1"
 
@@ -41,6 +45,7 @@ class Settings:
     lease_seconds: int = 30
     batch_size: int = 4
     bundle_ttl: int = 86400
+    tts_engine: str = field(default_factory=lambda: os.environ.get("SHANYE_TTS_ENGINE", ENGINE))
     zonos_root: Path = field(default_factory=lambda: Path(os.environ.get(
         'SHANYE_ZONOS_ROOT', '~/workspace/zonos3-mini')).expanduser())
     zonos_port: int = field(default_factory=lambda: int(os.environ.get('SHANYE_ZONOS_PORT', '17868')))
@@ -52,6 +57,22 @@ class Settings:
         'SHANYE_SPEECH_VERIFY_MODEL', '~/workspace/sensevoice-int8-20240717')).expanduser())
     speech_verify_threads: int = 2
     speech_verify_timeout: int = 60
+    omnivoice_python: Path = field(default_factory=lambda: Path(os.environ.get(
+        'SHANYE_OMNIVOICE_PYTHON', '~/workspace/shanye-tts-service/.omnivoice-venv/bin/python')).expanduser())
+    omnivoice_model_path: Path = field(default_factory=lambda: Path(os.environ.get(
+        'SHANYE_OMNIVOICE_MODEL_PATH', '~/workspace/omnivoice-model')).expanduser())
+    omnivoice_device: str = field(default_factory=lambda: os.environ.get(
+        'SHANYE_OMNIVOICE_DEVICE', 'cuda:0'))
+    omnivoice_steps: int = field(default_factory=lambda: int(os.environ.get(
+        'SHANYE_OMNIVOICE_STEPS', '16')))
+    omnivoice_batch_size: int = field(default_factory=lambda: int(os.environ.get(
+        'SHANYE_OMNIVOICE_BATCH_SIZE', '2')))
+    omnivoice_flashinfer: bool = field(default_factory=lambda: os.environ.get(
+        'SHANYE_OMNIVOICE_FLASHINFER', '1') == '1')
+    omnivoice_cuda_graph: bool = field(default_factory=lambda: os.environ.get(
+        'SHANYE_OMNIVOICE_CUDA_GRAPH', '0') == '1')
+    omnivoice_timeout: int = field(default_factory=lambda: int(os.environ.get(
+        'SHANYE_OMNIVOICE_TIMEOUT', '900')))
 
     @property
     def zonos_binary(self):
@@ -71,6 +92,23 @@ class Settings:
                 and all((self.zonos_model_path / name).is_file() for name in
                         ('backbone-ptq.gguf', 'zac-keep2.gguf'))
                 and (self.zonos_root / 'zh-heads.json').is_file())
+
+    @property
+    def omnivoice_python_ready(self):
+        return self.omnivoice_python.is_file() or shutil.which(str(self.omnivoice_python)) is not None
+
+    @property
+    def omnivoice_ready(self):
+        return (self.omnivoice_python_ready and self.omnivoice_model_path.is_dir()
+                and (self.omnivoice_model_path / 'config.json').is_file()
+                and (self.omnivoice_model_path / 'model.safetensors').is_file()
+                and (self.omnivoice_model_path / 'audio_tokenizer' / 'model.safetensors').is_file())
+
+    @property
+    def active_engine(self):
+        if self.tts_engine not in (ENGINE, OMNIVOICE_ENGINE):
+            raise ValueError(f'不支持的 SHANYE_TTS_ENGINE: {self.tts_engine}')
+        return self.tts_engine
     cosyvoice_low_memory: bool = field(
         default_factory=lambda: os.environ.get("SHANYE_COSYVOICE_LOW_MEMORY", "0") == "1"
     )
@@ -145,7 +183,7 @@ class Settings:
     @property
     def clone_model_ready(self):
         """Compatibility name used by the existing health/UI payload."""
-        return self.zonos_ready
+        return self.zonos_ready or self.omnivoice_ready
 
     def prepare(self):
         self.state.mkdir(parents=True, exist_ok=True, mode=0o700)

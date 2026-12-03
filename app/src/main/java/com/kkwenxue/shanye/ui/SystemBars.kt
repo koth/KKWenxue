@@ -10,7 +10,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 
-internal enum class SystemBarsMode { HOME, READER_LIGHT, READER_DARK, PLAYER, SYNTHESIS }
+internal enum class SystemBarsMode {
+    HOME, READER_LIGHT, READER_DARK, READER_CONTROLS_LIGHT, READER_CONTROLS_DARK, PLAYER, SYNTHESIS
+}
 
 /** One window owner: closing an overlay restores the current screen, not an old inset snapshot. */
 internal class SystemBarsController(private val window: Window) {
@@ -41,24 +43,29 @@ internal class SystemBarsController(private val window: Window) {
 
     private fun apply() {
         val mode = overlays.values.lastOrNull() ?: base
-        val reading = mode == SystemBarsMode.READER_LIGHT || mode == SystemBarsMode.READER_DARK
-        val dark = mode == SystemBarsMode.PLAYER || mode == SystemBarsMode.READER_DARK
+        val reading = mode == SystemBarsMode.READER_LIGHT || mode == SystemBarsMode.READER_DARK ||
+            mode == SystemBarsMode.READER_CONTROLS_LIGHT || mode == SystemBarsMode.READER_CONTROLS_DARK
+        val immersiveReader = mode == SystemBarsMode.READER_LIGHT || mode == SystemBarsMode.READER_DARK
+        val dark = mode == SystemBarsMode.PLAYER || mode == SystemBarsMode.READER_DARK || mode == SystemBarsMode.READER_CONTROLS_DARK
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.isAppearanceLightStatusBars = !dark
         controller.isAppearanceLightNavigationBars = !dark
         val color = when (mode) {
             SystemBarsMode.PLAYER -> Color.rgb(38, 25, 28)
-            SystemBarsMode.READER_DARK -> Color.rgb(32, 38, 34)
+            SystemBarsMode.READER_DARK, SystemBarsMode.READER_CONTROLS_DARK -> Color.rgb(32, 38, 34)
             else -> Color.rgb(247, 244, 237)
         }
         window.statusBarColor = color
         window.navigationBarColor = color
-        if (reading) {
+        if (immersiveReader) {
             controller.hide(WindowInsetsCompat.Type.systemBars())
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+        if (reading) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }

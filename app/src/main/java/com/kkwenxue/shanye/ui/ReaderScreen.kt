@@ -1,5 +1,9 @@
 package com.kkwenxue.shanye.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -29,6 +34,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.kkwenxue.shanye.data.*
@@ -94,6 +100,9 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
     var cacheRangeEnd by remember { mutableStateOf("") }
     var failedCacheJob by remember { mutableStateOf<String?>(null) }
     var selectedSentence by remember { mutableStateOf<SentenceRange?>(null) }
+    var posterFile by remember { mutableStateOf<java.io.File?>(null) }
+    var posterBusy by remember { mutableStateOf(false) }
+    var pendingPosterSave by remember { mutableStateOf<java.io.File?>(null) }
     val contentsState = rememberLazyListState()
     var script by remember(book.id) { mutableStateOf(store.scriptFor(book)) }
     var followAudio by remember { mutableStateOf(true) }
@@ -127,8 +136,53 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
             } catch(error: Exception){toast=error.message ?: "导出失败"}
         }
     }
+    val requestPosterPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val file=pendingPosterSave
+        pendingPosterSave=null
+        if (granted && file != null) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) { QuotePoster.saveToGallery(context,file) }
+                    toast="宣传画报已保存到相册"
+                } catch(error: Exception) { toast=error.message ?: "保存画报失败" }
+            }
+        } else if (!granted) toast="需要存储权限才能保存到相册"
+    }
+    fun savePoster(file: java.io.File) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            ContextCompat.checkSelfPermission(context,Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingPosterSave=file
+            requestPosterPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { QuotePoster.saveToGallery(context,file) }
+                toast="宣传画报已保存到相册"
+            } catch(error: Exception) { toast=error.message ?: "保存画报失败" }
+        }
+    }
+    fun preparePoster(sentence: SentenceRange) {
+        if (posterBusy) return
+        posterBusy=true
+        scope.launch {
+            try {
+                val file=withContext(Dispatchers.IO) {
+                    QuotePoster.createFile(context,QuotePosterContent(book.title,book.author,book.chapters[chapter].title,sentence.cleanText))
+                }
+                posterFile=file
+                sheet="poster"
+            } catch(error: Exception) { toast=error.message ?: "宣传画报生成失败" }
+            posterBusy=false
+        }
+    }
     LaunchedEffect(cacheTick, book.id) {
         cacheJobs=withContext(Dispatchers.IO){ChapterQueue(context).use{it.jobs(book.id)}}
+    }
+
+    LaunchedEffect(book.id, chapter) {
+        chapterRetry = 0
     }
 
     LaunchedEffect(book.id, chapter, chapterRetry) {
@@ -161,6 +215,9 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                 message.contains("章节目录版本已变化") ||
                 message.contains("章节不在当前目录中") ||
                 message.contains("章节不存在") ||
+                message.contains("章节身份不匹配") ||
+                message.contains("章节正文校验失败") ||
+                message.contains("章节大小校验失败") ||
                 message.contains("重新打开")) {
                 val oldTitle = book.chapters.getOrNull(chapter)?.title
                 val refreshed = runCatching {
@@ -175,6 +232,15 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                     chapterRetry++
                     return@LaunchedEffect
                 }
+            }
+            val retryable = !message.contains("章节不存在") &&
+                !message.contains("章节已移除") &&
+                !message.contains("章节身份无效") &&
+                !message.contains("在线书库")
+            if (retryable && chapterRetry < 3) {
+                delay(1_500L * (chapterRetry + 1))
+                chapterRetry++
+                return@LaunchedEffect
             }
             chapterError = error.message ?: "章节加载失败"
         }
@@ -279,6 +345,14 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
         return
     }
 
+    OverlaySystemBars(
+        if (controls || sheet != null) {
+            if (store.theme == 1) SystemBarsMode.READER_CONTROLS_DARK else SystemBarsMode.READER_CONTROLS_LIGHT
+        } else {
+            if (store.theme == 1) SystemBarsMode.READER_DARK else SystemBarsMode.READER_LIGHT
+        }
+    )
+
     Box(Modifier.fillMaxSize().background(colors.paper)) {
         AndroidView(factory={reader},modifier=Modifier.fillMaxSize(),update={ view ->
             view.onPosition={ page ->
@@ -310,7 +384,10 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                     if (loadingChapter) CircularProgressIndicator(Modifier.padding(top=16.dp),color=Accent)
                     Text(chapterError ?: "正在加载本章…", Modifier.padding(top=14.dp), color=colors.muted, fontSize=13.sp)
                     chapterError?.let {
-                        TextButton(onClick={ chapterError = null; chapterRetry++ }) { Text("重试") }
+                        TextButton(onClick={
+                            chapterError = null
+                            chapterRetry = if (chapterRetry >= 3) 0 else chapterRetry + 1
+                        }) { Text("重试") }
                         TextButton(onClick={sheet="contents"}){Text("查看目录")}
                     }
                 }
@@ -325,11 +402,12 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                 colors=colors,
                 modifier=Modifier.align(Alignment.BottomCenter),
                 onComment={sheet="comment"},
+                onShare={sentence -> preparePoster(sentence)},
                 onClear={selectedSentence=null; reader.clearSelection()}
             )
         }
         AnimatedVisibility(controls,Modifier.align(Alignment.TopCenter),enter=fadeIn(),exit=fadeOut()) {
-            Row(Modifier.fillMaxWidth().background(colors.paper).padding(start=12.dp,end=12.dp,top=18.dp,bottom=12.dp),verticalAlignment=Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().background(colors.panel.copy(alpha=.97f)).statusBarsPadding().padding(start=12.dp,end=12.dp,top=12.dp,bottom=12.dp),verticalAlignment=Alignment.CenterVertically) {
                 IconAction("back","返回书房",colors.ink,onExit)
                 Column(Modifier.weight(1f).padding(start=8.dp)) {
                     Text(book.title,fontSize=15.sp,fontFamily=Serif,fontWeight=FontWeight.Medium,color=colors.ink)
@@ -350,7 +428,7 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
             }
         }
         AnimatedVisibility(controls,Modifier.align(Alignment.BottomCenter),enter=fadeIn(),exit=fadeOut()) {
-            Column(Modifier.fillMaxWidth().background(colors.paper).padding(bottom=26.dp)) {
+            Column(Modifier.fillMaxWidth().background(colors.panel.copy(alpha=.98f)).navigationBarsPadding().padding(bottom=18.dp)) {
                 HorizontalDivider(color=colors.muted.copy(.15f))
                 Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=11.dp),verticalAlignment=Alignment.CenterVertically) {
                     IconAction("back","上一页",colors.muted) { reader.turn(-1) }
@@ -388,11 +466,14 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                 detail = if (imported != null) "${audioTime(AudioPlayback.position)} / ${audioTime(imported.durationMs)}"
                     else live?.status?.ifBlank { "本地朗读中" } ?: "本地朗读中",
                 currentText = if (imported != null) audioCue?.text else live?.currentText,
-                isPlaying = imported?.let { AudioPlayback.playing } ?: true,
+                isPlaying = imported?.let { AudioPlayback.playing } ?: (live?.paused != true),
                 onToggle = if (imported != null) {
                     { AudioPlayback.command(context, if (AudioPlayback.playing) "pause" else "resume") }
                 } else {
-                    { LocalTtsSynthesisService.stop(context) }
+                    {
+                        if (live?.paused == true) LocalTtsSynthesisService.resume(context)
+                        else LocalTtsSynthesisService.pause(context)
+                    }
                 },
                 onOpen = { sheet = "activeAudio" },
                 onClose = {
@@ -405,7 +486,7 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
             )
         }
         if(hint && !controls && !readerAudioActive) {
-            Text("轻点中央唤出菜单 · 长按一句发表评论",Modifier.align(Alignment.BottomCenter).padding(bottom=58.dp).background(colors.ink.copy(.88f),RoundedCornerShape(24.dp)).padding(horizontal=18.dp,vertical=11.dp),fontSize=11.sp,color=colors.paper)
+            Text("轻点中央唤出菜单 · 长按选择文字，可拖动扩展",Modifier.align(Alignment.BottomCenter).padding(bottom=58.dp).background(colors.ink.copy(.88f),RoundedCornerShape(24.dp)).padding(horizontal=18.dp,vertical=11.dp),fontSize=11.sp,color=colors.paper)
         }
         if(toast.isNotEmpty()) {
             Text(toast,Modifier.align(Alignment.Center).background(colors.ink.copy(.9f),RoundedCornerShape(10.dp)).padding(20.dp),color=colors.paper,fontSize=13.sp)
@@ -427,6 +508,96 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                                 toast="这句评论已保存"
                             }
                         )
+                    }
+                }
+                "poster" -> {
+                    val file=posterFile
+                    val preview=file?.let { remember(it) { BitmapFactory.decodeFile(it.absolutePath)?.asImageBitmap() } }
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal=24.dp)
+                            .padding(bottom=24.dp)
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(top=4.dp),
+                            verticalAlignment=Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("SHARE A PASSAGE", fontSize=10.sp, letterSpacing=1.8.sp, color=Accent)
+                                Text("分享这一段", Modifier.padding(top=6.dp), fontFamily=Serif, fontSize=26.sp, color=colors.ink)
+                                Text(
+                                    "${selection?.cleanText?.length ?: 0} 字 · ${book.chapters.getOrNull(chapter)?.title ?: "当前章节"}",
+                                    Modifier.padding(top=6.dp), fontSize=11.sp, color=colors.muted,
+                                    maxLines=1, overflow=TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                Modifier.size(46.dp).clip(CircleShape).background(Accent.copy(alpha=.12f)),
+                                contentAlignment=Alignment.Center,
+                            ) { Glyph("share", Accent, size=21.dp) }
+                        }
+                        Spacer(Modifier.height(18.dp))
+                        if (preview != null) {
+                            Card(
+                                Modifier.fillMaxWidth().aspectRatio(.75f),
+                                shape=RoundedCornerShape(22.dp),
+                                colors=CardDefaults.cardColors(containerColor=colors.paper),
+                                elevation=CardDefaults.cardElevation(defaultElevation=10.dp),
+                            ) {
+                                Image(
+                                    bitmap=preview,
+                                    contentDescription="宣传画报预览",
+                                    modifier=Modifier.fillMaxSize().clip(RoundedCornerShape(22.dp)),
+                                    contentScale=androidx.compose.ui.layout.ContentScale.Crop,
+                                )
+                            }
+                        } else if (posterBusy) {
+                            Box(Modifier.fillMaxWidth().aspectRatio(.75f), contentAlignment=Alignment.Center) {
+                                CircularProgressIndicator(color=Accent)
+                            }
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Surface(
+                            Modifier.fillMaxWidth(),
+                            shape=RoundedCornerShape(14.dp),
+                            color=colors.muted.copy(alpha=.07f),
+                        ) {
+                            Text(
+                                selection?.cleanText.orEmpty(),
+                                Modifier.padding(horizontal=16.dp, vertical=14.dp),
+                                fontFamily=Serif, fontSize=14.sp, lineHeight=23.sp,
+                                color=colors.ink, maxLines=3, overflow=TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().padding(top=18.dp),
+                            horizontalArrangement=Arrangement.spacedBy(12.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick={if(file != null) savePoster(file)},
+                                enabled=file != null && !posterBusy,
+                                modifier=Modifier.weight(1f).height(52.dp),
+                                shape=RoundedCornerShape(16.dp),
+                                border=ButtonDefaults.outlinedButtonBorder(enabled=file != null && !posterBusy),
+                            ) {
+                                Glyph("download", Accent, size=18.dp)
+                                Text("保存到相册", Modifier.padding(start=8.dp), color=Accent)
+                            }
+                            Button(
+                                onClick={
+                                    if(file != null) runCatching { QuotePoster.share(context,file,selection?.cleanText.orEmpty()) }
+                                        .onFailure { toast=it.message ?: "暂时无法分享" }
+                                },
+                                enabled=file != null && !posterBusy,
+                                modifier=Modifier.weight(1f).height(52.dp),
+                                shape=RoundedCornerShape(16.dp),
+                                colors=ButtonDefaults.buttonColors(containerColor=Accent, contentColor=Color.White),
+                            ) {
+                                Glyph("share", Color.White, size=18.dp)
+                                Text("分享海报", Modifier.padding(start=8.dp))
+                            }
+                        }
                     }
                 }
                 "contents" -> {
@@ -550,6 +721,7 @@ private fun SentenceActionBar(
     colors: ReaderColors,
     modifier: Modifier,
     onComment: () -> Unit,
+    onShare: (SentenceRange) -> Unit,
     onClear: () -> Unit
 ) {
     Column(
@@ -560,14 +732,15 @@ private fun SentenceActionBar(
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
             Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically) {
                 Glyph("comment",Accent,size=18.dp)
-                Text("已选中一句",Modifier.padding(start=8.dp),fontSize=11.sp,color=colors.muted)
+                Text("已选中一段文字",Modifier.padding(start=8.dp),fontSize=11.sp,color=colors.muted)
             }
             IconAction("close","取消选择",colors.muted,onClear)
         }
         Text(sentence.cleanText,Modifier.padding(top=9.dp,end=4.dp),fontFamily=Serif,fontSize=15.sp,lineHeight=24.sp,color=colors.ink,maxLines=3)
         Row(Modifier.fillMaxWidth().padding(top=11.dp),verticalAlignment=Alignment.CenterVertically) {
-            Text(if (comment == null) "给这句话留一句话" else "已写评论 · 可继续修改",fontSize=10.sp,color=colors.muted)
+            Text(if (comment == null) "给这段文字留一句话" else "已写评论 · 可继续修改",fontSize=10.sp,color=colors.muted)
             Spacer(Modifier.weight(1f))
+            Text("分享海报",Modifier.clip(RoundedCornerShape(8.dp)).clickable { onShare(sentence) }.padding(horizontal=12.dp,vertical=8.dp),fontSize=11.sp,color=colors.muted)
             Text(if (comment == null) "评论" else "修改评论",Modifier.clip(RoundedCornerShape(8.dp)).background(Accent.copy(.12f)).clickable(onClick=onComment).padding(horizontal=14.dp,vertical=8.dp),fontSize=11.sp,color=Accent)
         }
     }
@@ -582,8 +755,8 @@ private fun CommentEditor(
 ) {
     var body by remember(existing?.key) { mutableStateOf(existing?.body ?: "") }
     Column(Modifier.fillMaxWidth().padding(start=28.dp,end=28.dp,bottom=28.dp)) {
-        Text(if (existing == null) "评论这一句" else "修改评论",fontFamily=Serif,fontSize=24.sp,color=colors.ink)
-        Text("你的评论只会跟着这句原文保存。",Modifier.padding(top=7.dp),fontSize=11.sp,color=colors.muted)
+            Text(if (existing == null) "评论这段文字" else "修改评论",fontFamily=Serif,fontSize=24.sp,color=colors.ink)
+        Text("你的评论只会跟着这段原文保存。",Modifier.padding(top=7.dp),fontSize=11.sp,color=colors.muted)
         Text(sentence.cleanText,Modifier.padding(top=20.dp).clip(RoundedCornerShape(10.dp)).background(colors.muted.copy(.08f)).padding(15.dp),fontFamily=Serif,fontSize=15.sp,lineHeight=24.sp,color=colors.ink,maxLines=4)
         OutlinedTextField(
             value=body,

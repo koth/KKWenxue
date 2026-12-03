@@ -580,7 +580,7 @@ internal fun AudioPlayerScreen(
                     durationLabel = if (localLive.totalSegments > 0) "共${localLive.totalSegments}句" else "等待分句",
                     sliderEnabled = false,
                     preparing = false,
-                    isPlaying = localSynthesisActive,
+                    isPlaying = localSynthesisActive && !localLive.paused,
                     timerLabel = timerLabel(),
                     timerSelected = AudioPlayback.timerMode != 0,
                     speed = AudioPlayback.speed,
@@ -595,8 +595,10 @@ internal fun AudioPlayerScreen(
                     onPrevious = { if (localPrevious != null) synthesizeLocalChapter(localChapterIndex - 1) },
                     onNext = { if (localNext != null) synthesizeLocalChapter(localChapterIndex + 1) },
                     onPlayPause = {
-                        if (localSynthesisActive) stopSynthesis()
-                        else if (localChapterEntry) synthesizeLocally() else showSynthesis = true
+                        if (localSynthesisActive) {
+                            if (localLive.paused) LocalTtsSynthesisService.resume(context)
+                            else LocalTtsSynthesisService.pause(context)
+                        } else if (localChapterEntry) synthesizeLocally() else showSynthesis = true
                     },
                     onSeek = {},
                     onVoice = { chooser = PlayerChooser.VOICES },

@@ -6,7 +6,7 @@ import uuid
 
 from tts.common import digest, file_digest, has_spoken_content, NON_SPOKEN_REASON
 from .catalog import DomainError, materialize_inline, resolve
-from .config import ENGINE
+from .config import ENGINE, OMNIVOICE_ENGINE
 from .db import encoded, event, transaction
 from .presets import snapshot
 from .narration import chapter_parts, store_headings
@@ -70,10 +70,14 @@ def submit(db, settings, request, key, kind="synthesis", parent=None, frozen=Non
             raise DomainError("幂等键已用于不同请求", 409)
         return existing["id"]
     config = frozen or snapshot(
-        db, settings, request["voice_preset_version_id"], request.get("export")
+        db,
+        settings,
+        request["voice_preset_version_id"],
+        request.get("export"),
+        request.get("engine"),
     )
-    if config["generation"].get("engine") != ENGINE:
-        raise DomainError("旧合成引擎已停用，请选择 ZONOS3 已发布音色重新创建任务", 409)
+    if config["generation"].get("engine") not in (ENGINE, OMNIVOICE_ENGINE):
+        raise DomainError("旧合成配置已停用，请重新创建任务", 409)
     if request.get("inline_chapters"):
         if {c.get("id") for c in request["inline_chapters"]} != set(
             request["chapter_ids"]

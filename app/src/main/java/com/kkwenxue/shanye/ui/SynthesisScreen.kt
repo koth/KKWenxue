@@ -35,6 +35,7 @@ import java.text.DateFormat
 import java.util.Date
 
 private data class SynthesisVoice(val id: String, val name: String, val custom: Boolean = false)
+private data class SynthesisEngine(val id: String, val name: String)
 
 private val NarratorVoices = listOf(
     SynthesisVoice("clone-linchuan-zonos3-v1", "林川 · 克隆音色", custom = true),
@@ -45,6 +46,10 @@ private val NarratorVoices = listOf(
 
 // Keep the relay request's stable preset ID internal to the selection label.
 private val SynthesisVoices = NarratorVoices
+private val SynthesisEngines = listOf(
+    SynthesisEngine(SynthesisPayload.DEFAULT_ENGINE, "ZONOS3-Mini"),
+    SynthesisEngine(SynthesisPayload.OMNIVOICE_ENGINE, "OmniVoice"),
+)
 private val ExportSpeeds = listOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f)
 private fun exportSpeedLabel(speed: Float) = "${String.format(java.util.Locale.ROOT, "%.1f", speed)} 倍速"
 
@@ -86,9 +91,11 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
     var selectedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
     var parsedExpression by remember(selectedBookId) { mutableStateOf("") }
     var voiceId by rememberSaveable { mutableStateOf("clone-liluoshuoshuren-zonos3-v1") }
+    var engineId by rememberSaveable { mutableStateOf(SynthesisPayload.DEFAULT_ENGINE) }
     var exportSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
     var bookMenu by remember { mutableStateOf(false) }
     var voiceMenu by remember { mutableStateOf(false) }
+    var engineMenu by remember { mutableStateOf(false) }
     var speedMenu by remember { mutableStateOf(false) }
     var taskBookMenu by remember { mutableStateOf(false) }
     var taskBookFilterId by rememberSaveable { mutableStateOf("") }
@@ -263,6 +270,19 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                         }
                     }
                     item {
+                        Text("本次合成引擎", color=WorkbenchMuted, fontSize=12.sp)
+                        Box(Modifier.padding(top=8.dp)) {
+                            OutlinedButton(onClick={engineMenu=true}, enabled=!busy, modifier=Modifier.fillMaxWidth(), shape=RoundedCornerShape(12.dp)) {
+                                Text(SynthesisEngines.firstOrNull { it.id == engineId }?.name ?: "请选择引擎", Modifier.weight(1f).padding(vertical=8.dp), color=WorkbenchWhite)
+                                Glyph("next", WorkbenchMuted, size=16.dp)
+                            }
+                            DropdownMenu(expanded=engineMenu, onDismissRequest={engineMenu=false}) {
+                                SynthesisEngines.forEach { engine ->
+                                    DropdownMenuItem(text={Text(engine.name)}, onClick={engineId=engine.id; engineMenu=false})
+                                }
+                            }
+                        }
+                        Text("服务端未安装对应模型时，提交会被拒绝。", Modifier.padding(top=5.dp), fontSize=11.sp, color=WorkbenchMuted)
                         Text("朗读音色", color=WorkbenchMuted, fontSize=12.sp)
                         Box(Modifier.padding(top=8.dp)) {
                             OutlinedButton(onClick={voiceMenu=true}, enabled=!busy, modifier=Modifier.fillMaxWidth(), shape=RoundedCornerShape(12.dp)) {
@@ -270,7 +290,7 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                 Glyph("next", WorkbenchMuted, size=16.dp)
                             }
                             DropdownMenu(expanded=voiceMenu, onDismissRequest={voiceMenu=false}) {
-                                DropdownMenuItem(onClick={}, enabled=false, text={Text("ZONOS3 音色", color=WorkbenchMuted, fontSize=11.sp)})
+                                DropdownMenuItem(onClick={}, enabled=false, text={Text("服务器预置音色", color=WorkbenchMuted, fontSize=11.sp)})
                                 SynthesisVoices.forEach { voice -> DropdownMenuItem(text={Text(voice.name)}, onClick={voiceId=voice.id; voiceMenu=false}) }
                             }
                         }
@@ -296,7 +316,7 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                     val indices=selectedIndices
                                     val selected=SynthesisVoices.first { it.id == voiceId }
                                     val key=withContext(Dispatchers.IO) {
-                                        repository.prepare(config, selectedBook, indices, selected.id, selected.name, exportSpeed).also {
+                                        repository.prepare(config, selectedBook, indices, selected.id, selected.name, exportSpeed, engineId).also {
                                             SynthesisDownloads.enqueue(context,it,5)
                                         }
                                     }

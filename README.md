@@ -64,7 +64,7 @@ uv pip sync --python .venv/Scripts/python.exe server/requirements-dev-lock.txt
 
 正式合成使用 ZONOS3-Mini C++ CUDA 引擎，提供林川、说书先生、青年说书人和利落说书人音色；服务器和 App 默认使用利落说书人、1.0 倍速和 180ms 额外句间停顿。工作台启动时会自动扫描项目根目录 `sounds/` 下的 MP3、WAV、M4A、FLAC 和 AAC；同时存在同名 `.codes.npy` 的音频会出现在「旁白预设」中，本地工作台仍优先使用说书先生作为默认音色。没有预编码的音频会显示为未编码并禁止提交，避免点选后才报错。工作台也支持上传 3–30 秒 MP3/M4A/WAV/FLAC/AAC 录音创建新音色，首次在本机编码；联网时可发布到服务器，离线时保存在本机供试听，后续合成复用缓存。逐字稿可选。支持试听、持久任务、暂停/继续、失败重试、同步播放、M4A/JSON/ZIP 下载；旧任务及历史音频保留可播放。
 
-服务器离线时，工作台不会再把「先试听一段」请求转发到失效的 SSH 隧道：只要本机已有 `zonos3-cli`、`backbone-ptq.gguf`、`zac-keep2.gguf` 和 `sounds/*.codes.npy`，会自动切换到本地 GGML CPU 推理，生成一段本地 WAV 试听。离线试听限制为单章、单段预览，不创建服务器持久任务；完整章节合成仍需要服务器。模型默认查找 `tmp/zonos3-mini/ZONOS3-Mini-main/servers/ggml/gguf`，也可用 `SHANYE_LOCAL_TTS_ROOT` / `SHANYE_LOCAL_TTS_MODEL_DIR` 覆盖。
+服务器离线时，工作台不会再把「先试听一段」请求转发到失效的 SSH 隧道：只要本机已有 `zonos3-cli`、`backbone-ptq.gguf`、`zac-keep2.gguf` 和 `sounds/*.codes.npy`，会自动切换到本地 GGML CPU 推理，生成一段本地 WAV 试听。也可以执行 `powershell -ExecutionPolicy Bypass -File local/setup_omnivoice.ps1` 安装独立的 OmniVoice CUDA 环境和模型，然后在「声音设置 → 离线试听引擎」中切换试听；OmniVoice 使用 `sounds/` 下参考音频及同名 `.txt` 逐字稿，不连接服务器。离线试听限制为单章、单段预览，不创建服务器持久任务；完整章节合成仍需要服务器。ZONOS3 模型默认查找 `tmp/zonos3-mini/ZONOS3-Mini-main/servers/ggml/gguf`，OmniVoice 模型默认查找 `tmp/omnivoice-model`，也可用 `SHANYE_LOCAL_TTS_ROOT` / `SHANYE_LOCAL_TTS_MODEL_DIR` / `SHANYE_OMNIVOICE_MODEL_DIR` 覆盖。
 
 重新生成 App 预置音色的 `.codes.npy` 文件时，请按 [本地 TTS 音色编码文档](docs/local-tts-voice-encoding.md) 操作。Windows 下编码器的可执行文件和 `ggml` DLL 位于不同目录，且应先将参考音频转换为 ASCII 路径的 44.1kHz 单声道 WAV。
 

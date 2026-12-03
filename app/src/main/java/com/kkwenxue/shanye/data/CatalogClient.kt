@@ -395,7 +395,10 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
             if (params.isNotEmpty()) append("?${params.joinToString("&")}")
         }
         val connection = (URL("${baseUrl.trimEnd('/')}/v1/catalog/books/$bookId/chapters/$sourceId$suffix").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000; readTimeout = 60_000
+            // A cache request may make the catalog server fetch a missing
+            // chapter from the source site first. Keep the client from
+            // giving up while that bounded server-side fetch is in progress.
+            connectTimeout = 20_000; readTimeout = 180_000
             setRequestProperty("Accept", "application/json")
             etag?.let { setRequestProperty("If-None-Match", it) }
         }

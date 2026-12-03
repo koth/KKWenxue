@@ -121,6 +121,7 @@ class AudioPlaybackService : Service() {
                 override fun onFastForward() = seek(AudioPlayback.position + 15000)
                 override fun onRewind() = seek(AudioPlayback.position - 15000)
             })
+            setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
             isActive = true
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -165,6 +166,10 @@ class AudioPlaybackService : Service() {
         session.setMetadata(MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, item.title)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, item.voice)
             .putLong(MediaMetadata.METADATA_KEY_DURATION, item.durationMs.toLong()).build())
+        // Publish immediately after switching chapters so Bluetooth displays and
+        // the lock-screen notification never keep showing the previous chapter
+        // while the new media source is preparing.
+        publish()
         try {
             val media = MediaPlayer()
             player = media

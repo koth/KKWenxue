@@ -19,6 +19,7 @@ enum class LocalTtsLivePhase {
 
 data class LocalTtsLiveState(
     val phase: LocalTtsLivePhase = LocalTtsLivePhase.IDLE,
+    val paused: Boolean = false,
     val status: String = "",
     val bookId: String? = null,
     val chapterId: String? = null,
@@ -85,6 +86,18 @@ object LocalTtsLivePlayback {
         session?.stop()
     }
 
+    fun pauseActive(): Boolean {
+        val session = synchronized(lock) { active } ?: return false
+        session.pause()
+        return true
+    }
+
+    fun resumeActive(): Boolean {
+        val session = synchronized(lock) { active } ?: return false
+        session.resume()
+        return true
+    }
+
     internal fun publish(session: LocalTtsPlaybackSession, value: LocalTtsLiveState) {
         synchronized(lock) {
             if (active === session) live.value = value
@@ -143,7 +156,7 @@ class LocalTtsPlaybackSession internal constructor(
                 val cue = segment.cue
                 liveState = liveState.copy(
                     phase = LocalTtsLivePhase.PLAYING,
-                    status = "正在朗读",
+                    status = if (liveState.paused) "已暂停" else "正在朗读",
                     playedPositionMs = (positionMs - chapterStreamOriginMs).coerceAtLeast(0),
                     playedSegments = if (cue == null) liveState.playedSegments
                     else maxOf(liveState.playedSegments, segment.segmentIndex + 1),
@@ -171,7 +184,10 @@ class LocalTtsPlaybackSession internal constructor(
     fun beginSynthesis(message: String = "正在生成第一句…") {
         synchronized(this) {
             check(!stopped.get()) { "本地语音朗读已停止" }
-            liveState = liveState.copy(phase = LocalTtsLivePhase.PREBUFFERING, status = message)
+            liveState = liveState.copy(
+                phase = LocalTtsLivePhase.PREBUFFERING,
+                status = if (liveState.paused) "已暂停" else message,
+            )
             owner.publish(this, liveState)
         }
     }
@@ -179,7 +195,28 @@ class LocalTtsPlaybackSession internal constructor(
     fun status(message: String, phase: LocalTtsLivePhase = liveState.phase) {
         synchronized(this) {
             if (stopped.get()) return
-            liveState = liveState.copy(phase = phase, status = message)
+            liveState = liveState.copy(phase = phase, status = if (liveState.paused) "已暂停" else message)
+            owner.publish(this, liveState)
+        }
+    }
+
+    fun pause() {
+        synchronized(this) {
+            if (stopped.get() || liveState.paused) return
+            player.pause()
+            liveState = liveState.copy(paused = true, status = "已暂停")
+            owner.publish(this, liveState)
+        }
+    }
+
+    fun resume() {
+        synchronized(this) {
+            if (stopped.get() || !liveState.paused) return
+            player.resume()
+            liveState = liveState.copy(
+                paused = false,
+                status = if (liveState.phase == LocalTtsLivePhase.PLAYING) "正在朗读" else liveState.status,
+            )
             owner.publish(this, liveState)
         }
     }
@@ -217,7 +254,8 @@ class LocalTtsPlaybackSession internal constructor(
             continuousPlayback = continuing
             liveState = LocalTtsLiveState(
                 phase = LocalTtsLivePhase.SYNTHESIZING,
-                status = "正在准备下一章…",
+                paused = liveState.paused,
+                status = if (liveState.paused) "已暂停" else "正在准备下一章…",
                 bookId = newBookId,
                 chapterId = newChapterId,
                 chapterIndex = newChapterIndex
@@ -238,7 +276,7 @@ class LocalTtsPlaybackSession internal constructor(
             liveState = liveState.copy(
                 phase = if (!continuousPlayback && liveState.generatedSegments == 0) LocalTtsLivePhase.PREBUFFERING
                 else LocalTtsLivePhase.SYNTHESIZING,
-                status = if (!continuousPlayback && bufferedSpeechSegments < LOCAL_TTS_PREBUFFER_SENTENCES) {
+                status = if (liveState.paused) "已暂停" else if (!continuousPlayback && bufferedSpeechSegments < LOCAL_TTS_PREBUFFER_SENTENCES) {
                     "正在缓冲前${LOCAL_TTS_PREBUFFER_SENTENCES}句（$bufferedSpeechSegments/${LOCAL_TTS_PREBUFFER_SENTENCES}）…"
                 } else "正在合成下一句…",
                 totalSegments = maxOf(liveState.totalSegments, segment.totalSegments),

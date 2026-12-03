@@ -81,32 +81,58 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
         // If the reader turns the page first, it can fetch using its reserved slot.
         val body = local ?: ChapterRequests.run(interactive) {
             lock.withLock {
-                runInterruptible(Dispatchers.IO) {
-                    readCached(requestBook, chapter, key)?.let { return@runInterruptible it }
-                    val chapterId = chapter.id.substringAfter(":chapter:", "").substringBefore(":")
-                        .toLongOrNull() ?: chapter.id.substringAfter(":source:", "").toLongOrNull()
-                        ?: error("章节身份无效")
-                    val content = client.chapter(
-                        requireNotNull(requestBook.catalogBookId),
+                runInterruptible(Dispatchers.IO) { readCached(requestBook, chapter, key) }
+                    ?: fetchAndCache(requestBook, chapter, key, sourceKey, client)
+            }
+        }
+        return requestBook.copy(chapters = requestBook.chapters.mapIndexed { index, item ->
+            if (index == chapterIndex) item.copy(body = body) else item
+        })
+    }
+
+    private suspend fun fetchAndCache(
+        book: Book,
+        chapter: Chapter,
+        key: String,
+        sourceKey: String?,
+        client: CatalogClient
+    ): String {
+        val chapterId = chapter.id.substringAfter(":chapter:", "").substringBefore(":")
+            .toLongOrNull() ?: chapter.id.substringAfter(":source:", "").toLongOrNull()
+            ?: error("章节身份无效")
+        var lastError: Exception? = null
+        for (attempt in 0 until MAX_FETCH_ATTEMPTS) {
+            try {
+                val content = runInterruptible(Dispatchers.IO) {
+                    client.chapter(
+                        requireNotNull(book.catalogBookId),
                         chapterId,
-                        revision = requestBook.activeRevision,
+                        revision = book.activeRevision,
                         sourceKey = sourceKey
                     ) ?: error("章节正文未返回")
+                }
+                return runInterruptible(Dispatchers.IO) {
                     require(
-                        content.bookId == requestBook.catalogBookId &&
+                        content.bookId == book.catalogBookId &&
                             chapterIdsEquivalent(
                                 chapter.id,
                                 content.chapterId,
-                            requestBook.catalogBookId,
+                                book.catalogBookId,
                                 chapterId
                             ) &&
                             (content.sourceKey.isNullOrBlank() ||
-                            sourceKey.isNullOrBlank() ||
-                            content.sourceKey == sourceKey)
+                                sourceKey.isNullOrBlank() ||
+                                content.sourceKey == sourceKey)
                     ) { "章节身份不匹配" }
-                    require(content.revision == requestBook.activeRevision) { "章节目录版本已变化，请返回书架刷新" }
-                    require(content.bytes in 1..(2L * 1024 * 1024) && content.body.toByteArray(Charsets.UTF_8).size.toLong() == content.bytes) { "章节大小校验失败" }
-                    require(syncSha256(content.body) == content.sha256 && (chapter.bodySha256 == null || chapter.bodySha256 == content.sha256)) { "章节正文校验失败" }
+                    require(content.revision == book.activeRevision) { "章节目录版本已变化，请返回书架刷新" }
+                    require(
+                        content.bytes in 1..(2L * 1024 * 1024) &&
+                            content.body.toByteArray(Charsets.UTF_8).size.toLong() == content.bytes
+                    ) { "章节大小校验失败" }
+                    require(
+                        syncSha256(content.body) == content.sha256 &&
+                            (chapter.bodySha256 == null || chapter.bodySha256 == content.sha256)
+                    ) { "章节正文校验失败" }
                     val file = File(root, "$key.txt")
                     val temp = File(root, "$key-${UUID.randomUUID()}.tmp")
                     try {
@@ -114,12 +140,14 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
                         check(temp.renameTo(file)) { "无法保存章节缓存" }
                         BookDatabase(context).use { db ->
                             // A concurrent manifest update may have invalidated this request.
-                            val current = db.load(requestBook.id).firstOrNull()
-                            require(current == null || current.activeRevision == requestBook.activeRevision) { "章节目录已更新，请重新打开" }
+                            val current = db.load(book.id).firstOrNull()
+                            require(current == null || current.activeRevision == book.activeRevision) {
+                                "章节目录已更新，请重新打开"
+                            }
                             db.saveChapterCache(
-                                requestBook.id,
+                                book.id,
                                 chapter.id,
-                                requestBook.activeRevision.orEmpty(),
+                                book.activeRevision.orEmpty(),
                                 file.name,
                                 content.bytes,
                                 content.sha256,
@@ -128,14 +156,33 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
                             )
                         }
                         trimCache(setOf(file.name))
-                    } finally { temp.delete() }
+                    } finally {
+                        temp.delete()
+                    }
                     content.body
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                lastError = error
+                if (!isRetryableFetchError(error) || attempt == MAX_FETCH_ATTEMPTS - 1) throw error
+                delay(FETCH_RETRY_DELAYS[attempt])
             }
         }
-        return requestBook.copy(chapters = requestBook.chapters.mapIndexed { index, item ->
-            if (index == chapterIndex) item.copy(body = body) else item
-        })
+        throw lastError ?: error("章节下载失败")
+    }
+
+    private fun isRetryableFetchError(error: Exception): Boolean {
+        val message = error.message.orEmpty()
+        return !message.contains("没有这本书") &&
+            !message.contains("章节不存在") &&
+            !message.contains("来源章节不存在") &&
+            !message.contains("章节不在当前目录中") &&
+            !message.contains("章节身份无效") &&
+            !message.contains("章节目录已更新") &&
+            !message.contains("章节目录版本已变化") &&
+            !message.contains("刷新目录") &&
+            !message.contains("HTTP 409")
     }
 
     /** Session-scoped prefetch for reading and playback, independent of offline download jobs. */
@@ -171,6 +218,8 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
             db.onlineSource(book.id)?.takeUnless { it.isBlank() || it == "catalog" }
         } ?: "suduguu"
     }
+
+    internal fun sourceKey(book: Book): String = effectiveSourceKey(book).orEmpty()
 
     /**
      * Old catalog clients used the source site's chapter ID in the local
@@ -249,6 +298,8 @@ class OnlineChapterStore(context: Context, private val maxCacheBytes: Long = 512
         }
     }
     companion object {
+        private const val MAX_FETCH_ATTEMPTS = 4
+        private val FETCH_RETRY_DELAYS = longArrayOf(1_000L, 2_000L, 4_000L)
         private val locks = ConcurrentHashMap<String, Mutex>()
         private val trimLock = Any()
     }

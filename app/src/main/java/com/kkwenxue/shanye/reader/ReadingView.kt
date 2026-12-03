@@ -74,6 +74,7 @@ class ReadingView(context:Context):View(context) {
     private var currentSurface:Bitmap?=null
     private var targetSurface:Bitmap?=null
     private var selectedSentence: SentenceRange?=null
+    private var selectionAnchorOffset: Int? = null
     private var audioChapter=-1
     private var audioStart=0
     private var audioEnd=0
@@ -285,20 +286,48 @@ class ReadingView(context:Context):View(context) {
     fun clearSelection() {
         if (selectedSentence != null) {
             selectedSentence = null
+            selectionAnchorOffset = null
             onSentenceSelected(null)
             invalidate()
         }
     }
 
+    private fun offsetAt(x: Float, y: Float): Int? {
+        val p = pages.getOrNull(page) ?: return null
+        val contentTop = if (page == 0) firstTop else otherTop
+        val localY = (y - contentTop).coerceIn(0f, p.layout.height.toFloat()).toInt()
+        val localX = (x - margin).coerceIn(0f, (width - margin * 2).coerceAtLeast(1f))
+        val line = p.layout.getLineForVertical(localY).coerceIn(0, p.layout.lineCount - 1)
+        val localOffset = p.layout.getOffsetForHorizontal(line, localX)
+        return (p.start + localOffset).coerceIn(p.start, p.end)
+    }
+
+    private fun rangeAt(anchor: Int, offset: Int): SentenceRange? {
+        val source = textForChapter(chapterIndex)
+        if (source.isEmpty()) return null
+        val start = min(anchor, offset).coerceIn(0, source.length)
+        val end = max(anchor, offset).coerceIn(0, source.length)
+        if (start != end) return SentenceRange(start, end, source.substring(start, end))
+        return SentenceSegmentation.findAt(sentencesForChapter(chapterIndex), start)
+    }
+
     private fun selectSentenceAt(x: Float, y: Float) {
         val p = pages.getOrNull(page) ?: return
         val contentTop = if (page == 0) firstTop else otherTop
-        val localY = (y - contentTop).toInt()
-        if (x < margin || x > width - margin || localY < 0 || localY > p.layout.height) return
-        val line = p.layout.getLineForVertical(localY).coerceIn(0, p.layout.lineCount - 1)
-        val localOffset = p.layout.getOffsetForHorizontal(line, (x - margin).coerceAtLeast(0f))
-        val globalOffset = (p.start + localOffset).coerceIn(p.start, max(p.start, p.end - 1))
-        val selected = SentenceSegmentation.findAt(sentencesForChapter(chapterIndex), globalOffset) ?: return
+        val localY = y - contentTop
+        if (x < margin || x > width - margin || localY < 0f || localY > p.layout.height) return
+        val offset = offsetAt(x, y) ?: return
+        selectionAnchorOffset = offset
+        val selected = SentenceSegmentation.findAt(sentencesForChapter(chapterIndex), offset) ?: return
+        selectedSentence = selected
+        onSentenceSelected(selected)
+        invalidate()
+    }
+
+    private fun updateSelectionAt(x: Float, y: Float) {
+        val anchor = selectionAnchorOffset ?: return
+        val offset = offsetAt(x, y) ?: return
+        val selected = rangeAt(anchor, offset) ?: return
         selectedSentence = selected
         onSentenceSelected(selected)
         invalidate()
@@ -468,8 +497,10 @@ class ReadingView(context:Context):View(context) {
                 cancelSentenceLongPress()
                 val runnable = Runnable {
                     if (!dragging && !verticalGesture && !blockedGesture && animator == null) {
+                        clearSelection()
                         selectSentenceAt(downX, downY)
                         longPressTriggered = selectedSentence != null
+                        if (longPressTriggered) parent?.requestDisallowInterceptTouchEvent(true)
                     }
                 }
                 longPressRunnable = runnable
@@ -478,25 +509,34 @@ class ReadingView(context:Context):View(context) {
                 velocity=VelocityTracker.obtain().also {it.addMovement(event)}
             }
             MotionEvent.ACTION_MOVE -> if(!ignoreGesture) {
-                velocity?.addMovement(event)
-                if (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop) cancelSentenceLongPress()
-                moveGesture(event.x,event.y)
+                if (longPressTriggered) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    updateSelectionAt(event.x, event.y)
+                } else {
+                    velocity?.addMovement(event)
+                    if (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop) cancelSentenceLongPress()
+                    moveGesture(event.x,event.y)
+                }
             }
             MotionEvent.ACTION_UP -> {
                 if(ignoreGesture) {ignoreGesture=false; return true}
                 cancelSentenceLongPress()
-                velocity?.addMovement(event)
-                moveGesture(event.x,event.y)
-                if (longPressTriggered) {
+                val selectionGesture = longPressTriggered
+                if (selectionGesture) {
+                    updateSelectionAt(event.x, event.y)
                     longPressTriggered = false
-                } else if(dragging) {
+                } else {
+                    velocity?.addMovement(event)
+                    moveGesture(event.x,event.y)
+                }
+                if (!selectionGesture && dragging) {
                     velocity?.computeCurrentVelocity(1000)
                     val vx=velocity?.xVelocity ?: 0f
                     val complete=if(abs(vx)>minimumFling) -direction*vx>0f else progress>=.28f
                     dragging=false
                     settle(complete)
-                } else if(blockedGesture) notifyBoundary(if(event.x<downX) 1 else -1)
-                else if(!verticalGesture && abs(event.x-downX)<touchSlop && abs(event.y-downY)<touchSlop) {
+                } else if (!selectionGesture && blockedGesture) notifyBoundary(if(event.x<downX) 1 else -1)
+                else if (!selectionGesture && !verticalGesture && abs(event.x-downX)<touchSlop && abs(event.y-downY)<touchSlop) {
                     performClick()
                     when {event.x<width*.23f -> turn(-1); event.x>width*.77f -> turn(1); else -> onToggleMenu()}
                 }

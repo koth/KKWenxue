@@ -274,6 +274,8 @@ class SynthesisRelay(connection: RelayConnection) {
 }
 
 object SynthesisPayload {
+    const val DEFAULT_ENGINE = "zonos3-mini-ggml-cuda"
+    const val OMNIVOICE_ENGINE = "omnivoice-0.2.1-cuda"
     private val chapterNumberPattern = Regex("^第\\s*(\\d+)\\s*章")
 
     /** Number shown for the default range field, including unnumbered chapters. */
@@ -335,10 +337,12 @@ object SynthesisPayload {
         require(selected.size in 1..100) { "每批请选择 1–100 章" }
         return selected.sorted()
     }
-    fun create(book: Book, indices: List<Int>, voiceId: String, voiceName: String, key: String, speed: Float = 1f): JSONObject {
+    fun create(book: Book, indices: List<Int>, voiceId: String, voiceName: String, key: String, speed: Float = 1f,
+               engine: String = DEFAULT_ENGINE): JSONObject {
         require(indices.distinct().size == indices.size && indices.size in 1..100 && indices.all { it in book.chapters.indices }) { "章节选择无效" }
         require(voiceId.isNotBlank() && voiceId.length <= 200) { "请选择音色" }
         require(speed in setOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f)) { "成品语速必须为 0.8、0.9、1.0、1.1 或 1.2 倍" }
+        require(engine == DEFAULT_ENGINE || engine == OMNIVOICE_ENGINE) { "请选择有效的合成引擎" }
         val chapters = JSONArray()
         val ids = JSONArray()
         indices.sorted().forEach { index ->
@@ -354,9 +358,9 @@ object SynthesisPayload {
         val label = if (indices.size == 1) book.chapters[indices.first()].title else "${book.chapters[indices.first()].title} 等 ${indices.size} 章"
         return JSONObject().put("kind", "tts").put("dedupe_key", "android:$key").put("max_attempts", 3)
             .put("metadata", JSONObject().put("title", "${book.title.take(100)} · ${label.take(120)}")
-                .put("book_id", book.id).put("book_title", book.title.take(100)).put("voice", voiceName.take(100)).put("chapters", indices.size))
+                .put("book_id", book.id).put("book_title", book.title.take(100)).put("voice", voiceName.take(100)).put("engine", engine).put("chapters", indices.size))
             .put("payload", JSONObject().put("request", JSONObject().put("book_id", book.id).put("chapter_ids", ids)
-                .put("voice_preset_version_id", voiceId).put("mode", "reuse").put("inline_chapters", chapters)
+                .put("voice_preset_version_id", voiceId).put("engine", engine).put("mode", "reuse").put("inline_chapters", chapters)
                 .put("export", JSONObject().put("speed", speed.toDouble()).put("pause_ms", 180).put("normalize_loudness", false))))
     }
 
@@ -364,8 +368,9 @@ object SynthesisPayload {
      * Keep the same chapter identities and synthesis options while the online
      * chapter bodies are being fetched into the verified local cache.
      */
-    fun createPending(book: Book, indices: List<Int>, voiceId: String, voiceName: String, key: String, speed: Float = 1f): JSONObject =
-        create(book, indices, voiceId, voiceName, key, speed).apply {
+    fun createPending(book: Book, indices: List<Int>, voiceId: String, voiceName: String, key: String, speed: Float = 1f,
+                      engine: String = DEFAULT_ENGINE): JSONObject =
+        create(book, indices, voiceId, voiceName, key, speed, engine).apply {
             getJSONObject("payload").getJSONObject("request").put("content_pending", true)
         }
 

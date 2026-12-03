@@ -1,0 +1,2 @@
+# Install torch and torchaudio from the CUDA/ARM64 vendor wheels first.
+omnivoice==0.2.1

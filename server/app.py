@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .artifacts import available, create_bundle
 from .catalog import DomainError, materialize_inline, resolve
-from .config import Settings
+from .config import OMNIVOICE_ENGINE, Settings
 from .db import initialize, connect, transaction
 from .jobs import submit, detail, action, cached_audio, verified_file
 from .presets import capabilities, create_preset, snapshot
@@ -44,6 +44,7 @@ class JobRequest(StrictModel):
     book_id: str
     chapter_ids: list[str] = Field(min_length=1, max_length=2000)
     voice_preset_version_id: str = DEFAULT_PRESET_ID
+    engine: Literal["zonos3-mini-ggml-cuda", "omnivoice-0.2.1-cuda"] | None = None
     export: dict[str, Any] | None = None
     mode: Literal["reuse", "new-version"] = "reuse"
     inline_chapters: list[dict[str, Any]] | None = None
@@ -178,7 +179,11 @@ def create_app(settings: Settings):
                 x["free_bytes"] >= settings.min_free_bytes for x in disks
             ),
             "book_count": db.execute("SELECT count(*) FROM books").fetchone()[0],
-            "models": {"voice_clone_ready": settings.clone_model_ready},
+            "models": {
+                "voice_clone_ready": settings.clone_model_ready,
+                "engine": settings.active_engine,
+                "omnivoice_ready": settings.omnivoice_ready,
+            },
             "initialization": "explicit-import-only",
         }
 
@@ -299,6 +304,11 @@ def create_app(settings: Settings):
     @app.get("/api/v1/presets")
     def presets(db: Any = Depends(database)):
         items = []
+        available_engines = [
+            item["id"]
+            for item in capabilities(settings)["engines"]
+            if item["available"]
+        ]
         try:
             published={v['speaker'] for v in json.loads((settings.zonos_voice_path/'voices.json').read_text(encoding='utf-8'))['voices']}
         except (OSError,ValueError,KeyError):
@@ -314,10 +324,14 @@ def create_app(settings: Settings):
             item["builtin"] = item["id"] in BUILTIN_PRESET_IDS
             item["voice"] = {
                 "label": item["name"],
-                "description": "ZONOS3 · 预置男声" if item["builtin"] else "ZONOS3 · 预先克隆",
+                "description": ("OmniVoice · 预置男声" if settings.active_engine == OMNIVOICE_ENGINE
+                                else "ZONOS3 · 预置男声") if item["builtin"] else (
+                                    "OmniVoice · 预先克隆" if settings.active_engine == OMNIVOICE_ENGINE
+                                    else "ZONOS3 · 预先克隆"),
                 "native_language": "中文",
                 "preset_id": item["id"],
                 "speaker": item["speaker"],
+                "engines": available_engines,
             }
             items.append(item)
         return {"items": items}
@@ -342,7 +356,7 @@ def create_app(settings: Settings):
                     body.model_copy(update={"inline_chapters": None}), transient
                 )
         selected = resolve(db, body.book_id, chapter_ids=body.chapter_ids)
-        config = snapshot(db, settings, body.voice_preset_version_id, body.export)
+        config = snapshot(db, settings, body.voice_preset_version_id, body.export, body.engine)
         variant = digest(encoded(config["generation"]))
         total = reused = chars = skipped = 0
         for chapter in selected["chapters"]:

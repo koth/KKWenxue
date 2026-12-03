@@ -106,7 +106,8 @@ class SynthesisRepository(context: Context) {
         }, SQLiteDatabase.CONFLICT_IGNORE)
         db.update("tasks", ContentValues().apply { put("json", task.json) }, "endpoint=? AND id=?", arrayOf(endpoint, task.id))
     }
-    fun prepare(connection: RelayConnection, book: Book, indices: List<Int>, voiceId: String, voiceName: String, speed: Float = 1f): String {
+    fun prepare(connection: RelayConnection, book: Book, indices: List<Int>, voiceId: String, voiceName: String, speed: Float = 1f,
+                engine: String = SynthesisPayload.DEFAULT_ENGINE): String {
         val key = UUID.randomUUID().toString()
         val hydrated = try {
             kotlinx.coroutines.runBlocking {
@@ -121,14 +122,14 @@ class SynthesisRepository(context: Context) {
             // have reached the verified local cache. Keep a durable request so
             // a transient catalog miss cannot make the user's dispatch vanish.
             if (!book.isOnlineCatalogBook) throw error
-            val pendingKey = saveRequest(connection, key, SynthesisPayload.createPending(book, indices, voiceId, voiceName, key, speed))
+            val pendingKey = saveRequest(connection, key, SynthesisPayload.createPending(book, indices, voiceId, voiceName, key, speed, engine))
             // The delivery worker can also hydrate the request. Keeping the
             // cache enqueue best-effort means a scheduler hiccup cannot lose
             // the durable outbox entry.
             runCatching { OnlineChapterPrefetchWorker.enqueueRange(context, book, indices, "synthesis") }
             return pendingKey
         }
-        val request = SynthesisPayload.create(hydrated, indices, voiceId, voiceName, key, speed)
+        val request = SynthesisPayload.create(hydrated, indices, voiceId, voiceName, key, speed, engine)
         return saveRequest(connection, key, request)
     }
     fun prepareRetry(connection: RelayConnection, id: String): String {
@@ -227,8 +228,9 @@ class SynthesisRepository(context: Context) {
         require(indices.all { hydrated.chapters[it].body.isNotBlank() }) { "章节正文未返回" }
         val voiceId = source.getString("voice_preset_version_id")
         val voiceName = request.optJSONObject("metadata")?.optString("voice").orEmpty().ifBlank { voiceId }
+        val engine = source.optString("engine", SynthesisPayload.DEFAULT_ENGINE)
         val speed = payload.optJSONObject("export")?.optDouble("speed", 1.0) ?: 1.0
-        return SynthesisPayload.create(hydrated, indices, voiceId, voiceName, key, speed.toFloat())
+        return SynthesisPayload.create(hydrated, indices, voiceId, voiceName, key, speed.toFloat(), engine)
     }
     fun refresh(connection: RelayConnection, before: Long? = null): Long? {
         val client = SynthesisRelay(connection)
