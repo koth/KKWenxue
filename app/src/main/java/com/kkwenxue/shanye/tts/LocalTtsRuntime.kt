@@ -552,16 +552,20 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
             runCatching {
                 context.getSystemService(PerformanceHintManager::class.java)
                     ?.createHintSession(intArrayOf(tid), 50_000_000L)
-                    ?.also { it.setPreferPowerEfficiency(false) }
+                    ?.also {
+                        if (Build.VERSION.SDK_INT >= 35) it.setPreferPowerEfficiency(false)
+                    }
             }.getOrNull()
         } else null
         val startedAt = System.nanoTime()
         return try {
             block()
         } finally {
-            hintSession?.let { hint ->
-                runCatching { hint.reportActualWorkDuration(System.nanoTime() - startedAt) }
-                runCatching { hint.close() }
+            if (Build.VERSION.SDK_INT >= 31) {
+                hintSession?.let { hint ->
+                    runCatching { hint.reportActualWorkDuration(System.nanoTime() - startedAt) }
+                    runCatching { hint.close() }
+                }
             }
             runCatching { Process.setThreadPriority(previous) }
         }

@@ -13,11 +13,12 @@ val localTtsVoiceAssets = listOf(
     Triple("说书先生", "说书先生.mp3", "说书先生.txt") to "说书先生.codes.npy",
     Triple("青年说书人", "青年说书人.mp3", "青年说书人.txt") to "青年说书人.codes.npy",
     Triple("沉稳青年", "沉稳青年.mp3", "沉稳青年.txt") to "沉稳青年.codes.npy",
-    Triple("利落说书人", "利落说书人.mp3", "利落说书人.txt") to "利落说书人.codes.npy"
+    Triple("利落说书人", "利落说书人.mp3", "利落说书人.txt") to "利落说书人.codes.npy",
+    Triple("干练说书人", "干练说书人.mp3", "干练说书人.txt") to "干练说书人.codes.npy"
 )
 // Android local synthesis only consumes the encoded code files. Keep the source
 // MP3/TXT files in sounds for regeneration and reference metadata, but package
-// only the .codes.npy payload for these two presets.
+// only the .codes.npy payload for the built-in presets.
 val localTtsVoiceCodeAssets = emptyList<String>()
 
 android {
@@ -28,8 +29,8 @@ android {
         applicationId = "com.kkwenxue.shanye"
         minSdk = 26
         targetSdk = 35
-        versionCode = 56
-        versionName = "0.9.36"
+        versionCode = 57
+        versionName = "0.9.37"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -79,7 +80,7 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
                 "缺少预编码声线：${encoded.absolutePath}"
             }
         }
-        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人、沉稳青年、利落说书人")
+        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人、沉稳青年、利落说书人、干练说书人")
     }
 }
 
@@ -97,6 +98,10 @@ val syncEmbeddedLocalTtsAssets = tasks.register<Sync>("syncEmbeddedLocalTtsAsset
                 listOf(reference.second, reference.third, codes)
             } + localTtsVoiceCodeAssets
         )
+        // Avoid non-ASCII ZIP entry compatibility issues in AssetManager.
+        rename { name ->
+            if (name == "干练说书人.codes.npy") "GanLianShuoShuRen.codes.npy" else name
+        }
         into("voices")
     }
     into(localTtsAssets)

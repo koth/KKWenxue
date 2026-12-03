@@ -57,7 +57,8 @@ private val LocalVoiceOptions = listOf(
     LocalVoiceOption("clone-shuoshuxiansheng-zonos3-v2", "说书先生"),
     LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v2", "青年说书人"),
     LocalVoiceOption("clone-chenwenqingnian-zonos3-v1", "沉稳青年"),
-    LocalVoiceOption("clone-liluoshuoshuren-zonos3-v1", "利落说书人")
+    LocalVoiceOption("clone-liluoshuoshuren-zonos3-v1", "利落说书人"),
+    LocalVoiceOption("clone-upload-74aafeb754c30a3bdb9a0f0c", "干练说书人")
 )
 
 @OptIn(ExperimentalMaterial3Api::class)

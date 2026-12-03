@@ -63,10 +63,12 @@ class Settings:
         'SHANYE_OMNIVOICE_MODEL_PATH', '~/workspace/omnivoice-model')).expanduser())
     omnivoice_device: str = field(default_factory=lambda: os.environ.get(
         'SHANYE_OMNIVOICE_DEVICE', 'cuda:0'))
+    omnivoice_audio_tokenizer_device: str = field(default_factory=lambda: os.environ.get(
+        'SHANYE_OMNIVOICE_AUDIO_TOKENIZER_DEVICE', 'cpu'))
     omnivoice_steps: int = field(default_factory=lambda: int(os.environ.get(
         'SHANYE_OMNIVOICE_STEPS', '16')))
     omnivoice_batch_size: int = field(default_factory=lambda: int(os.environ.get(
-        'SHANYE_OMNIVOICE_BATCH_SIZE', '2')))
+        'SHANYE_OMNIVOICE_BATCH_SIZE', '1')))
     omnivoice_flashinfer: bool = field(default_factory=lambda: os.environ.get(
         'SHANYE_OMNIVOICE_FLASHINFER', '1') == '1')
     omnivoice_cuda_graph: bool = field(default_factory=lambda: os.environ.get(

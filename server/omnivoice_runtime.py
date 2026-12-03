@@ -76,6 +76,7 @@ class OmniVoiceEngine:
             str(Path(__file__).with_name("omnivoice_service.py")),
             "--model", str(self.settings.omnivoice_model_path),
             "--device", self.settings.omnivoice_device,
+            "--audio-tokenizer-device", self.settings.omnivoice_audio_tokenizer_device,
             "--steps", str(self.settings.omnivoice_steps),
             "--flashinfer", "1" if self.settings.omnivoice_flashinfer else "0",
             "--cuda-graph", "1" if self.settings.omnivoice_cuda_graph else "0",
@@ -86,6 +87,12 @@ class OmniVoiceEngine:
             "TRANSFORMERS_OFFLINE": "1",
             "HF_DATASETS_OFFLINE": "1",
             "TOKENIZERS_PARALLELISM": "false",
+            "PYTORCH_CUDA_ALLOC_CONF": os.environ.get(
+                "PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"
+            ),
+            # flashinfer's JIT compiler is installed in the OmniVoice venv.
+            "PATH": str(self.settings.omnivoice_python.parent) + os.pathsep
+                    + os.environ.get("PATH", ""),
         })
         process = subprocess.Popen(
             command,
@@ -130,13 +137,26 @@ class OmniVoiceEngine:
         try:
             process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
             process.stdin.flush()
-            response = responses.get(timeout=self.settings.omnivoice_timeout)
-        except (BrokenPipeError, OSError, queue.Empty) as exc:
+        except (BrokenPipeError, OSError) as exc:
             self.close()
             raise RuntimeError("OmniVoice 服务进程已退出") from exc
-        if not response.get("ok"):
-            raise RuntimeError(response.get("error", "OmniVoice 合成失败"))
-        return response
+        deadline = time.monotonic() + self.settings.omnivoice_timeout
+        while time.monotonic() < deadline:
+            # A killed CUDA process cannot put an error on the response queue.
+            # Detect it promptly instead of blocking until the full timeout.
+            if process.poll() is not None:
+                detail = "\n".join(self.stderr)[-2000:]
+                self.close()
+                raise RuntimeError("OmniVoice 服务进程已退出：" + detail)
+            try:
+                response = responses.get(timeout=min(1, max(.05, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+            if not response.get("ok"):
+                raise RuntimeError(response.get("error", "OmniVoice 合成失败"))
+            return response
+        self.close()
+        raise TimeoutError("OmniVoice 合成超时")
 
     def generate(self, rows, config):
         if config.get("engine") != OMNIVOICE_ENGINE or config.get("inference_revision") != OMNIVOICE_REVISION:

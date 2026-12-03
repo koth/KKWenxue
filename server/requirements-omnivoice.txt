@@ -1,2 +1,4 @@
 # Install torch and torchaudio from the CUDA/ARM64 vendor wheels first.
 omnivoice==0.2.1
+# Required when creating voice-clone prompts from the published reference audio.
+librosa==0.11.0

@@ -29,6 +29,12 @@
       "name": "利落说书人",
       "codes_path": "voices/利落说书人.codes.npy",
       "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸，是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己。"
+    },
+    {
+      "speaker": "clone:upload-74aafeb754c30a3bdb9a0f0c",
+      "name": "干练说书人",
+      "codes_path": "voices/GanLianShuoShuRen.codes.npy",
+      "reference_text": "夜雨中，青衫男子忽然停下脚步，嘴角泛起一丝冷笑。\n“既然来了，何必躲躲藏藏？”\n刹那间，长剑出鞘，寒光撕裂雨幕！"
     }
   ]
 }

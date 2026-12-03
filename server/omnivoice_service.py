@@ -20,6 +20,11 @@ def load_model(args):
 
     def load_tokenizer_without_remote_kernels(*loader_args, **loader_kwargs):
         loader_kwargs["use_kernels"] = False
+        tokenizer_device = getattr(args, "audio_tokenizer_device", "")
+        if tokenizer_device:
+            # On unified-memory Jetson, keeping the tokenizer on CPU avoids the
+            # CUDA allocator peak during reference-prompt encoding and decode.
+            loader_kwargs["device_map"] = tokenizer_device
         return original_loader(*loader_args, **loader_kwargs)
 
     HiggsAudioV2TokenizerModel.from_pretrained = load_tokenizer_without_remote_kernels
@@ -61,6 +66,9 @@ def generate(model, request, prompt_cache):
     if prompt is None:
         prompt = model.create_voice_clone_prompt(ref_audio=ref_audio, ref_text=ref_text)
         prompt_cache[cache_key] = prompt
+    if str(model.device).startswith("cuda"):
+        # Release reference-encoding workspaces before iterative decoding.
+        torch.cuda.empty_cache()
     texts = request["texts"]
     speeds = request.get("speeds") or [request.get("speed", 1.0)] * len(texts)
     if request.get("seed") is not None:
@@ -91,6 +99,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--audio-tokenizer-device", default="cpu")
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--flashinfer", choices=["0", "1"], default="1")
     parser.add_argument("--cuda-graph", choices=["0", "1"], default="0")
