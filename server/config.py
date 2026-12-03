@@ -11,7 +11,7 @@ REVISION = "2921b8821772b0bd10a04456863d21abf9d2f283"
 ENGINE = "zonos3-mini-ggml-cuda"
 OMNIVOICE_ENGINE = "omnivoice-0.2.1-cuda"
 OMNIVOICE_MODEL = "k2-fsa/OmniVoice"
-OMNIVOICE_REVISION = "omnivoice-resident-batch-v1"
+OMNIVOICE_REVISION = "omnivoice-resident-batch-v2"
 NORMALIZATION = "reader-canonical+OpenCC-t2s-v1"
 SEGMENTATION = "reader-sentence-bounded160-v1"
 

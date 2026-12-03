@@ -106,7 +106,13 @@ def main():
     args = parser.parse_args()
     try:
         model, device, flashinfer = load_model(args)
-        emit({"event": "ready", "device": device, "flashinfer": flashinfer})
+        emit({
+            "event": "ready",
+            "device": device,
+            "flashinfer": flashinfer,
+            "cuda_graph": flashinfer and args.cuda_graph == "1",
+            "audio_tokenizer_device": str(model.audio_tokenizer.device),
+        })
         prompt_cache = {}
         for line in sys.stdin:
             if not line.strip():

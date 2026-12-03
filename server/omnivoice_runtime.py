@@ -123,6 +123,8 @@ class OmniVoiceEngine:
                     engine=OMNIVOICE_ENGINE,
                     gpu=response.get("device", self.settings.omnivoice_device),
                     flashinfer=response.get("flashinfer", False),
+                    cuda_graph=response.get("cuda_graph", False),
+                    audio_tokenizer_device=response.get("audio_tokenizer_device", "unknown"),
                 )
                 return
             if response.get("event") == "failed":
