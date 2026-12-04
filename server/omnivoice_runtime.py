@@ -1,3 +1,4 @@
+"""Resident OmniVoice CUDA service: cached clone prompts, bounded utterances, QA."""
 from __future__ import annotations
 
 from collections import deque
@@ -13,10 +14,53 @@ import time
 import numpy as np
 
 from tts.common import file_digest, has_spoken_content
+from tts.audio import quiet_edge
 from .config import OMNIVOICE_ENGINE, OMNIVOICE_REVISION
 from .text_normalization import normalize_tts_text
 from .speech_verify import SpeechVerifier
-from .zonos_runtime import content_report, generation_seed
+from .zonos_runtime import bounded_generation_texts, content_report, generation_seed
+
+# Inference-only splitting, exactly as ZONOS3 does: the catalogue keeps its
+# 160-character source segments for stable IDs and Android UTF-16 anchors, but
+# OmniVoice is far more reliable on short complete clauses. The library's own
+# chunking only triggers above 30s of estimated audio, which these segments
+# never reach, so it is inert here.
+OMNIVOICE_SPEECH_PLAN = "omnivoice-bounded96-v1"
+GENERATION_MAX_CHARS = 96
+
+# A clause join sits on the punctuation that bounded_generation_texts cut at,
+# so the gap belongs to that mark rather than to a fixed constant. These follow
+# the pause lengths the ZONOS3 plan already publishes; only the difference to
+# the silence the model already produced is inserted.
+JOIN_PAUSE_MS = {
+    "，,﹐、､﹑": 250,
+    "；;﹔": 400,
+    "：:﹕": 300,
+    "。｡": 500,
+    "！!﹗": 500,
+    "？?﹖": 500,
+    "…⋯": 500,
+}
+# Cut points that fell on a space or the hard character limit carry no
+# punctuation of their own; treat them as the weakest possible boundary.
+DEFAULT_JOIN_PAUSE_MS = 120
+
+
+def join_pause_ms(text):
+    """Pause owed at a clause join, taken from the punctuation it was cut at."""
+    tail = text.rstrip()
+    while tail and tail[-1] in "”’」』》〉）)]}】〕":
+        tail = tail[:-1]
+    if not tail:
+        return DEFAULT_JOIN_PAUSE_MS
+    mark = tail[-1]
+    for group, pause in JOIN_PAUSE_MS.items():
+        if mark in group:
+            return pause
+    return DEFAULT_JOIN_PAUSE_MS
+
+
+SERVICE_SCRIPT = Path(__file__).with_name("omnivoice_service.py")
 
 
 class OmniVoiceEngine:
@@ -73,9 +117,9 @@ class OmniVoiceEngine:
         responses = queue.Queue()
         command = [
             str(self.settings.omnivoice_python),
-            str(Path(__file__).with_name("omnivoice_service.py")),
+            str(SERVICE_SCRIPT),
             "--model", str(self.settings.omnivoice_model_path),
-            "--device", self.settings.omnivoice_device,
+            "--device", str(self.settings.omnivoice_device),
             "--audio-tokenizer-device", self.settings.omnivoice_audio_tokenizer_device,
             "--steps", str(self.settings.omnivoice_steps),
             "--flashinfer", "1" if self.settings.omnivoice_flashinfer else "0",
@@ -161,67 +205,170 @@ class OmniVoiceEngine:
     def generate(self, rows, config):
         if config.get("engine") != OMNIVOICE_ENGINE or config.get("inference_revision") != OMNIVOICE_REVISION:
             raise RuntimeError("旧合成配置已停用，请使用当前 OmniVoice 服务端引擎创建任务")
+        if config.get("speech_plan") != OMNIVOICE_SPEECH_PLAN:
+            raise RuntimeError("未知的 OmniVoice 朗读策略")
         if not config.get("ref_audio_path") or not config.get("ref_audio_sha256"):
             raise RuntimeError("OmniVoice 任务缺少参考音频")
+        if not (config.get("ref_text") or "").strip():
+            raise RuntimeError("OmniVoice 任务缺少参考逐字稿，无法估算朗读时长")
         ref_path = (self.settings.audio / config["ref_audio_path"]).resolve()
         if (not ref_path.is_relative_to(self.settings.audio.resolve())
                 or not ref_path.is_file()
                 or file_digest(ref_path) != config["ref_audio_sha256"]):
             raise RuntimeError("参考音频缓存已变更，当前任务不能使用其他音色")
         speed = float(config.get("speed", 1.0))
-        texts = []
+        results = [None] * len(rows)
+        # One source segment becomes several short clauses, all sent in a single
+        # resident request so the service still batches across them.
+        plan = []
         for row in rows:
             if not has_spoken_content(row["spoken_text"]):
-                texts.append("")
-            else:
-                texts.append(normalize_tts_text(row["spoken_text"]))
-        results = [None] * len(rows)
+                plan.append(None)
+                continue
+            native = normalize_tts_text(row["spoken_text"])
+            plan.append(bounded_generation_texts(native, GENERATION_MAX_CHARS))
+        seed = generation_seed(rows[0], config) if rows else 0
         for start in range(0, len(rows), max(1, self.settings.omnivoice_batch_size)):
             batch_rows = rows[start:start + max(1, self.settings.omnivoice_batch_size)]
-            batch_texts = texts[start:start + len(batch_rows)]
-            valid = [(index, text) for index, text in enumerate(batch_texts) if text]
-            if not valid:
+            batch_plan = plan[start:start + len(batch_rows)]
+            # Flatten to a single request: the resident service batches across
+            # clauses, which is the whole point of splitting at 96 characters.
+            requests = [
+                (index, position, text)
+                for index, fragments in enumerate(batch_plan)
+                if fragments
+                for position, text in enumerate(fragments)
+            ]
+            if not requests:
                 for batch_index, row in enumerate(batch_rows):
                     self.last_execution[row["id"]] = {"engine": OMNIVOICE_ENGINE, "state": "skipped"}
                     results[start + batch_index] = ValueError("当前分段没有可朗读文本")
                 continue
             with tempfile.TemporaryDirectory(prefix="omnivoice-", dir=self.settings.state) as temp_dir:
-                output_paths = [str(Path(temp_dir) / f"{index}.npy") for index, _ in valid]
-                started = time.monotonic()
+                output_paths = [
+                    str(Path(temp_dir) / f"{index}-{position}.npy")
+                    for index, position, _ in requests
+                ]
+                began = time.monotonic()
                 response = self._request({
                     "op": "generate",
-                    "texts": [text for _, text in valid],
+                    "texts": [text for _, _, text in requests],
                     "ref_audio": str(ref_path),
-                    "ref_text": config.get("ref_text", ""),
+                    "ref_text": config["ref_text"],
                     "speed": speed,
                     "steps": self.settings.omnivoice_steps,
-                    "seed": generation_seed(batch_rows[0], config),
+                    "seed": seed,
                     "outputs": output_paths,
                 })
-                elapsed = time.monotonic() - started
-                for (index, _), output_path in zip(valid, response["files"]):
-                    samples = np.asarray(np.load(output_path, allow_pickle=False), dtype=np.float32)
-                    row = batch_rows[index]
-                    execution = {
-                        "seed": config.get("seed", 42),
-                        "engine": OMNIVOICE_ENGINE,
-                        "batch_size": len(valid),
-                        "inference_revision": OMNIVOICE_REVISION,
-                        "reference_cache_hit": response.get("prompt_cache_hit", False),
-                        "steps": self.settings.omnivoice_steps,
-                        "generation_seconds": elapsed / len(valid),
-                        "state": "completed",
-                    }
-                    self.last_execution[row["id"]] = execution
-                    if config.get("verification"):
-                        report = content_report(self.verifier.verify(row["spoken_text"], samples))
-                        execution["verification_checks"] = [report]
-                        if not report["accepted"]:
-                            execution.update(state="rejected-content", error="OmniVoice 内容校验未通过")
-                            results[start + index] = ValueError(
-                                "朗读内容校验未通过，当前片段未发布"
-                            )
-                            continue
-                        execution["content_verified"] = True
-                    results[start + index] = samples
+                elapsed = (time.monotonic() - began) / len(requests)
+                clips = {}
+                for (index, position, _), output_path in zip(requests, response["files"]):
+                    clips.setdefault(index, {})[position] = np.asarray(
+                        np.load(output_path, allow_pickle=False), dtype=np.float32
+                    )
+                for batch_index, row in enumerate(batch_rows):
+                    fragments = batch_plan[batch_index]
+                    if not fragments:
+                        self.last_execution[row["id"]] = {"engine": OMNIVOICE_ENGINE, "state": "skipped"}
+                        results[start + batch_index] = ValueError("当前分段没有可朗读文本")
+                        continue
+                    try:
+                        results[start + batch_index] = self._assemble(
+                            row, fragments, clips[batch_index], config, elapsed, response, seed
+                        )
+                    except Exception as exc:
+                        execution = self.last_execution.get(row["id"])
+                        # A content rejection has already recorded its own
+                        # terminal state; do not relabel it as a crash.
+                        if execution and execution.get("state") == "completed":
+                            execution.update(state="failed", error=str(exc))
+                        results[start + batch_index] = exc
         return results
+
+    def _assemble(self, row, fragments, clips, config, elapsed, response, seed):
+        parts = []
+        for position, text in enumerate(fragments):
+            parts.append(dict(
+                part_index=position,
+                text=text,
+                state="completed",
+                generation_seconds=elapsed,
+                audio_seconds=len(clips[position]) / 24000,
+            ))
+        execution = {
+            "seed": seed,
+            "engine": OMNIVOICE_ENGINE,
+            "inference_revision": OMNIVOICE_REVISION,
+            "speech_plan": OMNIVOICE_SPEECH_PLAN,
+            "reference_cache_hit": response.get("prompt_cache_hit", False),
+            "steps": self.settings.omnivoice_steps,
+            "batch_size": len(fragments),
+            "generation_seconds": elapsed * len(fragments),
+            "parts": parts,
+            "joins": [],
+            "verification_checks": [],
+            "state": "completed",
+        }
+        self.last_execution[row["id"]] = execution
+        arrays = []
+        for position, text in enumerate(fragments):
+            if position:
+                # The model already renders its own trailing silence for the
+                # punctuation it was given, so only the shortfall against the
+                # pause that mark deserves is inserted.
+                target = join_pause_ms(fragments[position - 1])
+                existing = quiet_edge(clips[position - 1], 24000, tail=True)
+                insert = max(0, round(target * 24) - existing)
+                if insert:
+                    arrays.append(np.zeros(insert, dtype=np.float32))
+                execution["joins"].append(dict(
+                    after_part=position - 1,
+                    reason=fragments[position - 1].rstrip()[-1:] or "space",
+                    target_ms=target,
+                    existing_ms=round(existing * 1000 / 24000),
+                    inserted_ms=round(insert * 1000 / 24000),
+                ))
+            arrays.append(clips[position])
+        samples = np.concatenate(arrays)
+        if config.get("verification"):
+            self._verify(row, fragments, clips, samples, execution)
+        execution["audio_seconds"] = len(samples) / 24000
+        return samples
+
+    def _verify(self, row, fragments, clips, samples, execution):
+        """Whole-segment check, falling back to per-clause coverage.
+
+        A single ASR pass over concatenated clauses can misalign repeated words
+        at an artificial boundary. Rechecking each generated clip still rejects
+        a real omission, because the missing text stays absent from its clip.
+        """
+        report = content_report(self.verifier.verify(row["spoken_text"], samples))
+        execution["verification_checks"].append(report)
+        if not report["accepted"] and len(fragments) > 1:
+            fragment_checks = []
+            for position, text in enumerate(fragments):
+                fragment_report = content_report(self.verifier.verify(text, clips[position]))
+                fragment_checks.append(fragment_report)
+                execution["verification_checks"].append({
+                    **fragment_report,
+                    "scope": "generated-fragment",
+                    "text": text,
+                })
+            if fragment_checks and all(check["accepted"] for check in fragment_checks):
+                report = {
+                    **report,
+                    "accepted": True,
+                    "tolerated": True,
+                    "fallback": "per-fragment-coverage",
+                    "fragment_checks": fragment_checks,
+                }
+                execution["verification_checks"][0] = report
+        if not report["accepted"]:
+            for part in execution["parts"]:
+                part["state"] = "rejected-content"
+            execution.update(state="rejected-content", error="OmniVoice 内容校验未通过")
+            raise ValueError(
+                "朗读内容校验未通过，存在明显漏读或大段内容差异，当前片段未发布；"
+                f"预期「{row['spoken_text'][:160]}」；识别「{report.get('transcript', '')[:160]}」"
+            )
+        execution["content_verified"] = True

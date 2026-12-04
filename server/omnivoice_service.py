@@ -57,14 +57,27 @@ def load_model(args):
 def generate(model, request, prompt_cache):
     import numpy as np
     import torch
+    from omnivoice.utils.text import add_punctuation
 
     ref_audio = str(Path(request["ref_audio"]).resolve())
-    ref_text = request.get("ref_text", "")
+    ref_text = (request.get("ref_text") or "").strip()
+    if not ref_text:
+        # Without a transcript the model falls back to estimating duration from
+        # an unrelated English sentence, so the target length has nothing to do
+        # with the text being read and the tail is dropped.
+        raise ValueError("OmniVoice 合成需要与参考音频逐字对应的文本")
     cache_key = (ref_audio, ref_text)
     prompt = prompt_cache.get(cache_key)
     prompt_cache_hit = prompt is not None
     if prompt is None:
-        prompt = model.create_voice_clone_prompt(ref_audio=ref_audio, ref_text=ref_text)
+        # preprocess_prompt=False keeps the reference audio aligned with its
+        # transcript. The library default removes every pause longer than
+        # 200 ms from the audio but leaves the transcript untouched, which
+        # inflates the speaking rate and under-estimates the target length.
+        prompt = model.create_voice_clone_prompt(
+            ref_audio=ref_audio, ref_text=ref_text, preprocess_prompt=False
+        )
+        prompt.ref_text = add_punctuation(ref_text)
         prompt_cache[cache_key] = prompt
     if str(model.device).startswith("cuda"):
         # Release reference-encoding workspaces before iterative decoding.
@@ -80,6 +93,13 @@ def generate(model, request, prompt_cache):
         voice_clone_prompt=prompt,
         speed=speeds,
         num_step=int(request.get("steps", 16)),
+        # The library default removes every silence longer than 500 ms and
+        # keeps only 100 ms at each edge at a -50 dBFS threshold, which cuts
+        # quiet trailing syllables. Edge handling belongs to the server, which
+        # trims and fades whole clips without inspecting the waveform.
+        postprocess_output=False,
+        pad_duration=0.0,
+        fade_duration=0.0,
     )
     if len(outputs) != len(texts):
         raise RuntimeError("OmniVoice 返回数量与请求不一致")
@@ -88,11 +108,26 @@ def generate(model, request, prompt_cache):
         samples = np.asarray(audio, dtype=np.float32)
         if samples.ndim != 1 or samples.size == 0 or not np.isfinite(samples).all():
             raise RuntimeError("OmniVoice 返回了无效音频")
+        samples = soften_edges(samples, model.sampling_rate)
         path = Path(request["outputs"][index])
         path.parent.mkdir(parents=True, exist_ok=True)
         np.save(path, samples, allow_pickle=False)
         files.append(str(path))
     return files, prompt_cache_hit
+
+
+def soften_edges(samples, sample_rate, seconds=0.005):
+    """Ramp the first/last few milliseconds so decoded clips never click."""
+    import numpy as np
+
+    width = min(int(seconds * sample_rate), len(samples) // 2)
+    if width <= 0:
+        return samples
+    samples = samples.copy()
+    ramp = np.linspace(0.0, 1.0, width, dtype=np.float32)
+    samples[:width] *= ramp
+    samples[-width:] *= ramp[::-1]
+    return samples
 
 
 def main():
