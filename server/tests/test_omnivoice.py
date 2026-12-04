@@ -59,6 +59,8 @@ class OmniVoiceConfigTests(unittest.TestCase):
             self.assertEqual(ENGINE, settings.active_engine)
             self.assertEqual(OMNIVOICE_ENGINE, config["engine"])
             self.assertEqual("voice-clone-prompt", config["inference_mode"])
+            self.assertEqual([16.0], config["cuda_graph_buckets"])
+            self.assertEqual(1, config["batch_size"])
 
 if __name__ == "__main__":
     unittest.main()

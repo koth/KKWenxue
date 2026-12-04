@@ -119,6 +119,7 @@ def snapshot(db, settings, preset_id, export, engine=None):
             style_source='reference-audio',text_frontend=True,seed=42,dtype='float16',
             steps=settings.omnivoice_steps,batch_size=settings.omnivoice_batch_size,
             flashinfer=settings.omnivoice_flashinfer,cuda_graph=settings.omnivoice_cuda_graph,
+            cuda_graph_buckets=list(settings.omnivoice_cuda_graph_buckets),
             audio_tokenizer_device=settings.omnivoice_audio_tokenizer_device,
             speed=1.0,ref_audio_sha256=voice['audio_sha256'],ref_audio_path=voice['audio_path'],
             ref_text=voice.get('transcript',''),normalization=NORMALIZATION,segmentation=SEGMENTATION)

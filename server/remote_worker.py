@@ -28,7 +28,7 @@ from pydantic import ValidationError
 from .artifacts import create_bundle
 from .app import JobRequest
 from .catalog import DomainError
-from .config import Settings
+from .config import OMNIVOICE_ENGINE, OMNIVOICE_REVISION, Settings
 from .db import connect, initialize
 from .jobs import TERMINAL, detail, submit, action
 from .relay_results import ResultStore, ResultServer
@@ -317,7 +317,16 @@ class RemoteWorker:
                         if request != parent["request"]:
                             raise DomainError("重试必须沿用原任务的文本、音色和参数", 409)
                         if parent["state"] in {"failed", "partial_failed"}:
-                            local_id = action(db, self.settings, parent_id, "retry-failed", key)
+                            generation = parent["config"]["generation"]
+                            if (generation.get("engine") == OMNIVOICE_ENGINE and
+                                    generation.get("inference_revision") != OMNIVOICE_REVISION):
+                                # Do not feed an obsolete frozen OmniVoice snapshot to
+                                # the new runtime. Re-snapshot the identical request so
+                                # text, voice and export options stay unchanged.
+                                log.info("Refreshing old OmniVoice retry %s to %s", parent_id, OMNIVOICE_REVISION)
+                                local_id = submit(db, self.settings, request, key, "synthesis")
+                            else:
+                                local_id = action(db, self.settings, parent_id, "retry-failed", key)
                         elif parent["state"] != "cancelled":
                             # Already recovering/completed: wait for/reuse it, never duplicate synthesis.
                             local_id = submit(db, self.settings, request, key, "synthesis",

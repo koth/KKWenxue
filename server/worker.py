@@ -203,6 +203,10 @@ class Worker:
             raise ValueError(f"不支持的合成引擎: {engine_id}")
         if hasattr(self.engine, "close"):
             self.engine.close()
+        # Runtime acceleration flags belong to the active engine, not the
+        # previously resident one after a ZONOS3 <-> OmniVoice switch.
+        for key in ("flashinfer", "cuda_graph", "audio_tokenizer_device", "cuda_graph_buckets"):
+            self.status.pop(key, None)
         self.engine = (
             OmniVoiceEngine(self.settings, self.status)
             if engine_id == OMNIVOICE_ENGINE

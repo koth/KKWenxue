@@ -80,6 +80,9 @@ class OmniVoiceEngine:
             "--steps", str(self.settings.omnivoice_steps),
             "--flashinfer", "1" if self.settings.omnivoice_flashinfer else "0",
             "--cuda-graph", "1" if self.settings.omnivoice_cuda_graph else "0",
+            "--cuda-graph-buckets", ",".join(
+                str(value) for value in self.settings.omnivoice_cuda_graph_buckets
+            ),
         ]
         environment = dict(os.environ)
         environment.update({
@@ -125,6 +128,7 @@ class OmniVoiceEngine:
                     flashinfer=response.get("flashinfer", False),
                     cuda_graph=response.get("cuda_graph", False),
                     audio_tokenizer_device=response.get("audio_tokenizer_device", "unknown"),
+                    cuda_graph_buckets=response.get("cuda_graph_buckets", []),
                 )
                 return
             if response.get("event") == "failed":

@@ -47,7 +47,15 @@ def load_model(args):
         try:
             from omnivoice.models.omnivoice_flashinfer import apply_flashinfer
 
-            apply_flashinfer(model, enable_cuda_graph=args.cuda_graph == "1")
+            use_graph = args.cuda_graph == "1"
+            buckets = [
+                float(value.strip())
+                for value in getattr(args, "cuda_graph_buckets", "16").split(",")
+                if value.strip()
+            ] if use_graph else None
+            # A single duration bucket prevents unbounded one-graph-per-length
+            # growth on long chapters. Oversized inputs use the eager fallback.
+            apply_flashinfer(model, enable_cuda_graph=use_graph, cuda_graph_buckets=buckets)
             flashinfer = True
         except Exception as exc:
             print(f"FlashInfer disabled: {exc}", file=sys.stderr, flush=True)
@@ -103,6 +111,7 @@ def main():
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--flashinfer", choices=["0", "1"], default="1")
     parser.add_argument("--cuda-graph", choices=["0", "1"], default="0")
+    parser.add_argument("--cuda-graph-buckets", default="16")
     args = parser.parse_args()
     try:
         model, device, flashinfer = load_model(args)
@@ -112,6 +121,9 @@ def main():
             "flashinfer": flashinfer,
             "cuda_graph": flashinfer and args.cuda_graph == "1",
             "audio_tokenizer_device": str(model.audio_tokenizer.device),
+            "cuda_graph_buckets": [
+                float(value.strip()) for value in args.cuda_graph_buckets.split(",") if value.strip()
+            ] if flashinfer and args.cuda_graph == "1" else [],
         })
         prompt_cache = {}
         for line in sys.stdin:

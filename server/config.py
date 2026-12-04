@@ -11,7 +11,7 @@ REVISION = "2921b8821772b0bd10a04456863d21abf9d2f283"
 ENGINE = "zonos3-mini-ggml-cuda"
 OMNIVOICE_ENGINE = "omnivoice-0.2.1-cuda"
 OMNIVOICE_MODEL = "k2-fsa/OmniVoice"
-OMNIVOICE_REVISION = "omnivoice-resident-batch-v2"
+OMNIVOICE_REVISION = "omnivoice-resident-batch-v3"
 NORMALIZATION = "reader-canonical+OpenCC-t2s-v1"
 SEGMENTATION = "reader-sentence-bounded160-v1"
 
@@ -73,6 +73,10 @@ class Settings:
         'SHANYE_OMNIVOICE_FLASHINFER', '1') == '1')
     omnivoice_cuda_graph: bool = field(default_factory=lambda: os.environ.get(
         'SHANYE_OMNIVOICE_CUDA_GRAPH', '0') == '1')
+    omnivoice_cuda_graph_buckets: tuple[float, ...] = field(default_factory=lambda: tuple(
+        float(value.strip()) for value in os.environ.get(
+            'SHANYE_OMNIVOICE_CUDA_GRAPH_BUCKETS', '16').split(',') if value.strip()
+    ))
     omnivoice_timeout: int = field(default_factory=lambda: int(os.environ.get(
         'SHANYE_OMNIVOICE_TIMEOUT', '900')))
 

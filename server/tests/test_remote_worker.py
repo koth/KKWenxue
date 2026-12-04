@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import zipfile
 
 from server.catalog import import_sqlite
 from server.cli import create_demo
-from server.config import ENGINE, Settings
+from server.config import ENGINE, OMNIVOICE_ENGINE, OMNIVOICE_REVISION, Settings
 from server.voices import DEFAULT_PRESET_ID, DEFAULT_CLONE_ID
 from server.tests.fixtures import install_test_voice
 from server.db import initialize, connect
@@ -123,6 +124,20 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(self.relay.fail.call_args.kwargs["retryable"])
         self.assertIsNone(self.worker.local_job("relay:" + self.task["id"]))
 
+    def test_android_engine_field_is_accepted_and_forwarded_for_both_engines(self):
+        for index, engine in enumerate((ENGINE, OMNIVOICE_ENGINE)):
+            with self.subTest(engine=engine):
+                task = {
+                    **self.task,
+                    "id": f"55555555-5555-4555-8555-55555555555{index}",
+                    "payload": {"request": {**self.task["payload"]["request"], "engine": engine}},
+                }
+                self.worker.resume_local_if_paused = Mock()
+                with patch("server.remote_worker.submit", return_value="local-id") as submit:
+                    self.assertEqual("local-id", self.worker.submit_local(task))
+                forwarded = submit.call_args.args[2]
+                self.assertEqual(engine, forwarded["engine"])
+
     def test_local_pipeline_publishes_without_upload_then_transfers_on_demand(self):
         engine = TestEngine()
         stop = threading.Event()
@@ -226,6 +241,42 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(LocalJobFailed) as raised:
             self.worker.wait_for_local(Mock(),first,'synthesis')
         self.assertTrue(raised.exception.retryable)
+
+    def test_omnivoice_retry_of_old_revision_resnapshots_the_identical_request(self):
+        self.settings.omnivoice_python = Path(sys.executable)
+        model = self.temp.name + "/omnivoice-model"
+        Path(model, "audio_tokenizer").mkdir(parents=True)
+        for name in ("config.json", "model.safetensors"):
+            Path(model, name).touch()
+        Path(model, "audio_tokenizer", "model.safetensors").touch()
+        self.settings.omnivoice_model_path = Path(model)
+        request = {
+            **self.task["payload"]["request"],
+            "engine": OMNIVOICE_ENGINE,
+            "export": None,
+            "inline_chapters": None,
+            "mode": "reuse",
+        }
+        original = self.worker.submit_local({
+            **self.task, "payload": {"request": request},
+        })
+        with connect(self.settings) as db:
+            row = db.execute("SELECT config_json FROM jobs WHERE id=?", (original,)).fetchone()
+            config = json.loads(row[0])
+            config["generation"]["inference_revision"] = "omnivoice-resident-batch-v2"
+            db.execute("UPDATE jobs SET state='failed',config_json=? WHERE id=?",
+                       (json.dumps(config), original))
+        retry = self.worker.submit_local({
+            **self.task,
+            "id": "66666666-6666-4666-8666-666666666666",
+            "payload": {"request": request, "retry_of": self.task["id"]},
+        })
+        current = self.worker.local_detail(retry)
+        self.assertNotEqual(original, retry)
+        self.assertIsNone(current["parent_job_id"])
+        self.assertEqual(request, current["request"])
+        self.assertEqual(OMNIVOICE_REVISION,
+                         current["config"]["generation"]["inference_revision"])
 
     def test_manual_retry_freezes_original_config_and_rejects_changed_text_or_voice(self):
         first=self.fail_one_segment()
