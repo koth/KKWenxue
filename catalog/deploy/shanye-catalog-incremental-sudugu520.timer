@@ -1,10 +1,11 @@
 [Unit]
-Description=Shanye catalog sudugu520 incremental timer (every 10 min)
+Description=Shanye catalog sudugu520 incremental timer (hourly at :40)
 
 [Timer]
-OnCalendar=*:5/10
-RandomizedDelaySec=30
-Persistent=true
+OnCalendar=*-*-* *:40:00
+AccuracySec=1s
+RandomizedDelaySec=30s
+Persistent=false
 
 [Install]
 WantedBy=timers.target

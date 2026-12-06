@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import closing
 import json
 from pathlib import Path
@@ -335,6 +336,11 @@ def main():
     parser = argparse.ArgumentParser(description="山页 TTS 显式管理命令")
     subs = parser.add_subparsers(dest="command", required=True)
     subs.add_parser("init")
+    p = subs.add_parser("publish-builtin-voice")
+    p.add_argument("--preset-id", required=True)
+    p.add_argument("--audio", type=Path, required=True, help="44.1 kHz mono PCM WAV")
+    p.add_argument("--codes", type=Path, required=True)
+    p.add_argument("--transcript", type=Path, required=True)
     subs.add_parser("audit")
     subs.add_parser("check-storage")
     p = subs.add_parser("import-book")
@@ -360,6 +366,24 @@ def main():
             "audio": str(settings.audio),
             "initialized": True,
         }
+    elif args.command == "publish-builtin-voice":
+        from .voice_publish import publish_reference
+        from .voices import BUILTIN_CLONE_PRESETS
+
+        name = next((name for preset_id, name, _ in BUILTIN_CLONE_PRESETS
+                     if preset_id == args.preset_id), None)
+        if name is None:
+            parser.error("未知的内置音色")
+        audio, codes = args.audio.read_bytes(), args.codes.read_bytes()
+        with closing(connect(settings)) as db:
+            result = publish_reference(db, settings, {
+                "name": name,
+                "ref_text": args.transcript.read_text(encoding="utf-8-sig"),
+                "audio_base64": base64.b64encode(audio).decode(),
+                "codes_base64": base64.b64encode(codes).decode(),
+                "audio_sha256": digest(audio),
+                "codes_sha256": digest(codes),
+            }, builtin_id=args.preset_id)
     elif args.command == "import-book":
         result = import_sqlite(settings, args.source, args.book_id, args.namespace)
     elif args.command == "create-demo":

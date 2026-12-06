@@ -57,6 +57,7 @@ class LocalTtsModelPack(context: Context) {
             return manifest
         }
         val asset = when (voiceId) {
+            LocalTtsRuntime.DEFAULT_VOICE_ID -> XINPAI_VOICE_ASSET
             "clone-linchuan-zonos3-v1" -> "LinChuan.codes.npy"
             "clone-shuoshuxiansheng-zonos3-v2" -> "说书先生.codes.npy"
             "clone-nianqingshuoshuren-zonos3-v2" -> "青年说书人.codes.npy"
@@ -342,6 +343,7 @@ class LocalTtsModelPack(context: Context) {
             lower == "青年说书人" -> "clone:nianqingshuoshuren-zonos3-v2"
             lower == "沉稳青年" -> "clone:chenwenqingnian-zonos3-v1"
             lower == "利落说书人" -> "clone:liluoshuoshuren-zonos3-v1"
+            asset == XINPAI_VOICE_ASSET -> "clone:xinpaishuoshuren-zonos3-v1"
             lower == "ganlianshuoshuren" -> "clone:upload-74aafeb754c30a3bdb9a0f0c"
             lower.contains("shuoshuren1") -> "clone:upload-53677481cc5fa643ef6413ff"
             lower.contains("shuoshuren2") -> "clone:upload-8b3a4bdcb1e3db46b0f78b89"
@@ -353,6 +355,7 @@ class LocalTtsModelPack(context: Context) {
             lower == "青年说书人" -> "青年说书人"
             lower == "沉稳青年" -> "沉稳青年"
             lower == "利落说书人" -> "利落说书人"
+            asset == XINPAI_VOICE_ASSET -> "新派说书人"
             lower == "ganlianshuoshuren" -> "干练说书人"
             lower.contains("shuoshuren1") -> "说书人一"
             lower.contains("shuoshuren2") -> "说书人二"
@@ -516,7 +519,9 @@ class LocalTtsModelPack(context: Context) {
     }
 
     companion object {
+        private const val XINPAI_VOICE_ASSET = "XinPaiShuoShuRen.codes.npy"
         private val BUILTIN_VOICE_ASSETS = listOf(
+            XINPAI_VOICE_ASSET,
             "LinChuan.codes.npy",
             "说书先生.codes.npy",
             "青年说书人.codes.npy",

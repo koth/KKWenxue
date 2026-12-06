@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.media.MediaMetadataRetriever
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -85,11 +86,14 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
 
     fun load(books: List<Book>): List<AudioChapter> {
         val result = mutableListOf<AudioChapter>()
+        val resolver = StoredChapterResolver()
         readableDatabase.rawQuery("SELECT manifest FROM artifacts ORDER BY imported_at DESC, rowid DESC", null).use { rows ->
             while (rows.moveToNext()) runCatching {
                 val manifest = JSONObject(rows.getString(0))
-                val item = parse(manifest, books)
+                val item = parse(manifest, books, resolver)
                 if (item.file.isFile) result.add(item)
+            }.onFailure { error ->
+                Log.w(TAG, "跳过不可恢复的听书音频版本：${error.message}")
             }
         }
         return result
@@ -132,10 +136,10 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
      */
     fun latestPlaybackPosition(item: AudioChapter): Int? {
         val checkpoint = latestPlaybackCheckpoint(item.bookId) ?: return null
-        if (checkpoint.anchor.chapterId != item.chapterId) return null
         if (checkpoint.artifactId == item.id) {
             checkpoint.mediaPositionMs?.let { return it.coerceIn(0, item.durationMs) }
         }
+        if (checkpoint.anchor.chapterId != item.chapterId) return null
         val lastTextOffset = item.cues
             .filter { it.kind != "title" }
             .maxOfOrNull { it.end }
@@ -256,7 +260,7 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
     fun lastPlayed(items: List<AudioChapter>): AudioChapter? {
         val checkpoint = latestPlaybackCheckpoint() ?: return null
         items.firstOrNull {
-            it.id == checkpoint.artifactId && it.bookId == checkpoint.anchor.bookId && it.chapterId == checkpoint.anchor.chapterId
+            it.id == checkpoint.artifactId && it.bookId == checkpoint.anchor.bookId
         }?.let { return it }
         // A local-live checkpoint has no artifact ID of its own. Reuse the
         // preferred artifact from the same chapter and map its text offset;
@@ -274,13 +278,18 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
         if (index < 0) return null
         val next = book.chapters.getOrNull(index + 1) ?: return null
         val versions = mutableListOf<AudioChapter>()
+        val resolver = StoredChapterResolver()
+        val currentIds = book.chapters.mapTo(hashSetOf()) { it.id }
         readableDatabase.rawQuery(
-            "SELECT manifest FROM artifacts WHERE book_id=? AND chapter_id=? ORDER BY imported_at DESC, rowid DESC",
-            arrayOf(book.id, next.id)
+            "SELECT chapter_id, manifest FROM artifacts WHERE book_id=? ORDER BY imported_at DESC, rowid DESC",
+            arrayOf(book.id)
         ).use { rows ->
-            while (rows.moveToNext()) runCatching {
-                parse(JSONObject(rows.getString(0)), listOf(book))
-            }.getOrNull()?.takeIf { it.file.isFile }?.let(versions::add)
+            while (rows.moveToNext()) {
+                val originalId = rows.getString(0)
+                if (originalId != next.id && originalId in currentIds) continue
+                runCatching { parse(JSONObject(rows.getString(1)), listOf(book), resolver) }
+                    .getOrNull()?.takeIf { it.chapterId == next.id && it.file.isFile }?.let(versions::add)
+            }
         }
         // Clone labels all read '克隆音色'; compare the actual speaker/ref ID.
         return preferred(versions.filter { it.voiceKey == current.voiceKey }, next.id)
@@ -298,6 +307,7 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
             val archiveFile = File(staging, "bundle.zip")
             input.use { source -> archiveFile.outputStream().use { copyLimited(source, it, MAX_PACKAGE) } }
             val manifests = mutableListOf<String>()
+            val resolver = StoredChapterResolver()
             ZipFile(archiveFile).use { zip ->
                 require(zip.size() <= 5000) { "听书包文件数过多，请分批导入" }
                 val catalogueEntry = zip.getEntry("catalogue.json") ?: error("请选择工作台下载的听书 ZIP 包（包含 catalogue.json）")
@@ -318,9 +328,10 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
                     require(expanded<=MAX_PACKAGE) { "听书包过大，请分批导入" }
                     require(sha256(raw.toByteArray()) == entry.getString("manifest_sha256")) { "章节清单校验失败" }
                     val manifest = JSONObject(raw)
-                    val item = parse(manifest, books)
+                    require(entry.getString("chapter_id") == manifest.getString("chapter_id")) { "目录与章节不一致" }
+                    val item = parse(manifest, books, resolver)
                     require(ids.add(item.id)) { "听书包包含重复版本" }
-                    require(entry.getString("artifact_id") == item.id && entry.getString("chapter_id") == item.chapterId) { "目录与章节不一致" }
+                    require(entry.getString("artifact_id") == item.id) { "目录与章节不一致" }
                     require(entry.getString("audio_sha256") == manifest.getString("audio_sha256")) { "目录与音频校验不一致" }
                     val folder = File(staging, item.id).apply { mkdirs() }
                     val audio = File(folder, "chapter.m4a")
@@ -372,19 +383,57 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
         }
     }
 
-    private fun parse(manifest: JSONObject, books: List<Book>): AudioChapter {
+    private inner class StoredChapterResolver {
+        private val store = OnlineChapterStore(context)
+        private val byBook = mutableMapOf<String, Map<String, List<Int>>>()
+
+        fun byText(book: Book, hash: String): Pair<Int, Chapter>? {
+            val index = byBook.getOrPut(book.id) {
+                book.chapters.indices.mapNotNull { index ->
+                    store.cached(book, index)?.let { syncSha256(it.text) to index }
+                }.groupBy({ it.first }, { it.second })
+            }[hash]?.singleOrNull() ?: return null
+            return store.cached(book, index)?.let { index to it }
+        }
+
+        fun byManifest(book: Book, manifest: JSONObject): Pair<Int, Chapter>? {
+            val title = manifest.optString("title").trim()
+            val declaredIndex = manifest.optInt("chapter_index", -1)
+            val index = when {
+                declaredIndex in book.chapters.indices &&
+                    (title.isBlank() || book.chapters[declaredIndex].title == title) -> declaredIndex
+                title.isNotBlank() -> book.chapters.indices.singleOrNull { book.chapters[it].title == title }
+                else -> null
+            } ?: return null
+            val chapter = store.cached(book, index) ?: book.chapters[index]
+            return index to chapter
+        }
+    }
+
+    private fun parse(manifest: JSONObject, books: List<Book>, resolver: StoredChapterResolver? = null): AudioChapter {
         require(manifest.getInt("schema_version") == 2 && manifest.getBoolean("complete")) { "只能导入完整章节，试听音频不能作为整章导入" }
         require(manifest.getString("offsets") == "UTF-16 into Android Chapter.text") { "不支持的原文定位格式" }
         val id = manifest.getString("artifact_id")
         require(id.matches(Regex("[a-f0-9]{32}"))) { "音频版本编号无效" }
         val book = books.firstOrNull { it.id == manifest.getString("book_id") } ?: error("本机没有这本书，请先导入相同的小说文本")
         require(book.catalogBookId != null && (book.remoteSource == "catalog" || book.catalogSourceKey != null)) { "听书包只能关联在线书库中的书籍" }
-        val index = book.chapters.indexOfFirst { it.id == manifest.getString("chapter_id") }
-        require(index >= 0) { "本机没有对应章节，请检查小说版本" }
-        val chapter = OnlineChapterStore(context).cached(book,index) ?: error("请先缓存对应章节正文")
-        val sourceHash = sha256(chapter.text.toByteArray())
-        require(manifest.getString("source_sha256") == sourceHash) { "${chapter.title} 原文版本不同，无法匹配音频" }
-        require(manifest.getString("source_revision") == chapter.audioSourceRevision) { "章节修订校验失败" }
+        val originalId = manifest.getString("chapter_id")
+        val sourceHash = manifest.getString("source_sha256")
+        val exactIndex = book.chapters.indexOfFirst { it.id == originalId }
+        val stored = when {
+            exactIndex >= 0 -> {
+                val chapter = OnlineChapterStore(context).cached(book, exactIndex) ?: book.chapters[exactIndex]
+                exactIndex to chapter
+            }
+            resolver != null -> resolver.byText(book, sourceHash) ?: resolver.byManifest(book, manifest)
+            else -> null
+        } ?: error("本机没有对应章节，请检查小说版本")
+        val (index, chapter) = stored
+        val bodyAvailable = chapter.body.isNotBlank()
+        if (bodyAvailable) {
+            require(syncSha256(chapter.text) == sourceHash) { "${chapter.title} 原文版本不同，无法匹配音频" }
+            require(manifest.getString("source_revision") == chapter.copy(id = originalId).audioSourceRevision) { "章节修订校验失败" }
+        }
         val duration = manifest.getInt("duration_ms")
         require(duration > 0) { "音频时长无效" }
         val cues = mutableListOf<AudioCue>()
@@ -401,9 +450,16 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
             if (kind == "title") {
                 require(start == 0 && end == 0 && startMs >= previousMs && endMs > startMs && endMs <= duration) { "${chapter.title} 标题 cue 无效" }
             } else {
-                require(start >= previousEnd && end > start && end <= chapter.text.length &&
-                    startMs >= previousMs && endMs > startMs && endMs <= duration &&
-                    chapter.text.substring(start, end) == cue.getString("original_text")) { "${chapter.title} 音频与原文定位不一致" }
+                val originalText = cue.getString("original_text")
+                val textMatches = if (bodyAvailable) {
+                    end <= chapter.text.length && chapter.text.substring(start, end) == originalText
+                } else {
+                    end - start == originalText.length
+                }
+                require(start >= previousEnd && end > start &&
+                    startMs >= previousMs && endMs > startMs && endMs <= duration && textMatches) {
+                    "${chapter.title} 音频与原文定位不一致"
+                }
             }
             cues.add(AudioCue(startMs, endMs, start, end, cue.getString("original_text"), kind))
             previousMs = endMs
@@ -420,15 +476,18 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
             "clone-shuoshuxiansheng-zonos3-v2", "clone:shuoshuxiansheng-zonos3-v2" -> "说书先生"
             "clone-nianqingshuoshuren-zonos3-v2", "clone:nianqingshuoshuren-zonos3-v2" -> "青年说书人"
             "clone-liluoshuoshuren-zonos3-v1", "clone:liluoshuoshuren-zonos3-v1" -> "利落说书人"
+            SynthesisPayload.XINPAI_VOICE_ID, "clone:xinpaishuoshuren-zonos3-v1" -> "新派说书人"
             else -> if (speaker.startsWith("clone:")) "克隆音色" else speaker.replace('_', ' ')
         }
         return AudioChapter(
             id, book.id, chapter.id, index, chapter.title, voice, duration, cues,
-            File(root, "$id/chapter.m4a"), speaker, manifest.getString("source_revision")
+            File(root, "$id/chapter.m4a"), speaker,
+            if (bodyAvailable) chapter.audioSourceRevision else manifest.getString("source_revision")
         )
     }
 
     companion object {
+        private const val TAG = "AudioLibrary"
         private const val LAST_LISTENED_BOOK = "lastListenedBook"
         private const val LISTENING_PREFIX = "listening:"
         internal fun playbackPreferences(context: Context): SharedPreferences =

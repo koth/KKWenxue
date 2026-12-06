@@ -114,6 +114,148 @@ function Icon({ name = "book", size = 20 }: { name?: string; size?: number }) {
   );
 }
 
+function MiniMaxVoiceDesignPanel() {
+  const [apiKey, setApiKey] = useState("");
+  const [endpoint, setEndpoint] = useState("https://api.minimax.io");
+  const [prompt, setPrompt] = useState(
+    "沉稳的成年男声，低沉有磁性，语速中等，吐字清晰，适合长篇小说旁白，自然停顿，不要夸张表演",
+  );
+  const [previewText, setPreviewText] = useState(
+    "夜色压过城墙，远处的钟声响了三下。谁也没有想到，故事会从这一刻开始改变。",
+  );
+  const [speechText, setSpeechText] = useState("");
+  const [customVoiceId, setCustomVoiceId] = useState("");
+  const [voiceId, setVoiceId] = useState("");
+  const [model, setModel] = useState("speech-2.8-hd");
+  const [generationSpeed, setGenerationSpeed] = useState(1);
+  const [generationPitch, setGenerationPitch] = useState(0);
+  const [audioUrl, setAudioUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [playbackVolume, setPlaybackVolume] = useState(1);
+  const audio = useRef<HTMLAudioElement>(null);
+
+  useEffect(() => {
+    if (audio.current) {
+      audio.current.playbackRate = playbackRate;
+      audio.current.volume = playbackVolume;
+    }
+  }, [playbackRate, playbackVolume, audioUrl]);
+
+  async function designVoice() {
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await api("/api/v1/minimax/voice-design", {
+        api_key: apiKey,
+        endpoint,
+        prompt,
+        preview_text: previewText,
+        voice_id: customVoiceId,
+      });
+      setVoiceId(result.voice_id);
+      setSpeechText(previewText);
+      setAudioUrl(`data:${result.mime_type || "audio/mpeg"};base64,${result.audio_base64}`);
+      setMessage("音色已生成，可以试听。通过一次 T2A 朗读后，MiniMax 才会长期保留这个音色。");
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function synthesizeVoice() {
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await api("/api/v1/minimax/t2a", {
+        api_key: apiKey,
+        endpoint,
+        voice_id: voiceId,
+        text: speechText,
+        model,
+        speed: generationSpeed,
+        pitch: generationPitch,
+        volume: 1,
+      });
+      setAudioUrl(`data:${result.mime_type || "audio/mpeg"};base64,${result.audio_base64}`);
+      setMessage("朗读音频已生成。下面的语速和音量只影响当前试听，也可以下载当前音频。");
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="voice-design">
+      <div className="voice-design-intro">
+        <p className="eyebrow">MINIMAX / VOICE DESIGN</p>
+        <h2>设计一个原创声音</h2>
+        <p>用文字描述音色，先试听，再让它朗读一段正式文本。API Key 只从本地工作台转发，不会写入项目文件。</p>
+      </div>
+      <div className="voice-design-grid">
+        <div className="voice-design-form">
+          <label className="design-field">
+            MiniMax API Key
+            <input type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="粘贴 Bearer API Key" />
+          </label>
+          <label className="design-field">
+            接口地址
+            <input value={endpoint} onChange={(e) => setEndpoint(e.target.value)} placeholder="https://api.minimax.io" />
+          </label>
+          <label className="design-field">
+            音色描述
+            <textarea rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="年龄、音质、情绪、节奏、使用场景" />
+          </label>
+          <label className="design-field">
+            试听文本 <small>{previewText.length}/500</small>
+            <textarea rows={4} value={previewText} maxLength={500} onChange={(e) => setPreviewText(e.target.value)} placeholder="这段文字会直接生成试听音频" />
+          </label>
+          <label className="design-field">
+            自定义 voice_id <small>可选</small>
+            <input value={customVoiceId} onChange={(e) => setCustomVoiceId(e.target.value)} placeholder="留空则自动生成" />
+          </label>
+          <button className="primary design-submit" disabled={busy || !apiKey || !prompt || !previewText} onClick={designVoice}>
+            {busy ? "正在请求 MiniMax…" : "设计音色并试听"}
+          </button>
+        </div>
+        <div className="voice-design-result">
+          {!voiceId ? (
+            <div className="design-empty"><Icon name="wave" size={32} /><b>还没有音色</b><span>完成左侧描述后，这里会出现试听播放器。</span></div>
+          ) : (
+            <>
+              <div className="design-result-head">
+                <div><p className="eyebrow">GENERATED VOICE</p><h3>音色已生成</h3><code>{voiceId}</code></div>
+                <span className="voice-status">MiniMax</span>
+              </div>
+              {audioUrl && <audio ref={audio} controls src={audioUrl} onLoadedMetadata={(e) => { e.currentTarget.playbackRate = playbackRate; e.currentTarget.volume = playbackVolume; }} />}
+              <label className="design-field">
+                继续朗读的文本 <small>{speechText.length}/10000</small>
+                <textarea rows={6} value={speechText} maxLength={10000} onChange={(e) => setSpeechText(e.target.value)} placeholder="输入要让这个声音朗读的内容" />
+              </label>
+              <div className="design-options">
+                <label className="design-field">模型<select value={model} onChange={(e) => setModel(e.target.value)}><option value="speech-2.8-hd">Speech 2.8 HD</option><option value="speech-2.8-turbo">Speech 2.8 Turbo</option></select></label>
+                <label className="design-field">生成语速 <b>{generationSpeed.toFixed(1)}×</b><input type="range" min="0.5" max="2" step="0.1" value={generationSpeed} onChange={(e) => setGenerationSpeed(Number(e.target.value))} /></label>
+                <label className="design-field">生成音调 <b>{generationPitch > 0 ? `+${generationPitch}` : generationPitch}</b><input type="range" min="-12" max="12" step="1" value={generationPitch} onChange={(e) => setGenerationPitch(Number(e.target.value))} /></label>
+              </div>
+              <button className="primary design-submit" disabled={busy || !speechText} onClick={synthesizeVoice}>{busy ? "正在生成朗读…" : "用这个音色生成声音"}</button>
+              <div className="design-post">
+                <div className="design-post-title"><b>后处理试听</b><span>不改动源文件</span></div>
+                <label>试听语速 <select value={playbackRate} onChange={(e) => setPlaybackRate(Number(e.target.value))}>{[0.75, 1, 1.15, 1.25, 1.5, 2].map((value) => <option key={value} value={value}>{value}×</option>)}</select></label>
+                <label>试听音量 <input type="range" min="0" max="1" step="0.05" value={playbackVolume} onChange={(e) => setPlaybackVolume(Number(e.target.value))} /></label>
+                {audioUrl && <a className="download-audio" href={audioUrl} download={`minimax-${voiceId}.mp3`}><Icon name="download" size={15} /> 下载当前音频</a>}
+              </div>
+            </>
+          )}
+          {message && <p className="design-message" role="status">{message}</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const [books, setBooks] = useState<any[]>([]),
     [book, setBook] = useState(""),
@@ -148,6 +290,7 @@ function App() {
     [serverEngine, setServerEngine] = useState("zonos3-mini-ggml-cuda"),
     [serverEngineChoices, setServerEngineChoices] = useState<any[]>([]),
     [selectedServerEngine, setSelectedServerEngine] = useState(""),
+    [serverPresetDefaults, setServerPresetDefaults] = useState<Record<string, string>>({}),
     [localEngine, setLocalEngine] = useState(""),
     [jobs, setJobs] = useState<any[]>([]),
     [estimate, setEstimate] = useState<any>(null),
@@ -222,8 +365,14 @@ function App() {
         ? item.voice.engines.includes(selectedServerEngine || serverEngine)
         : presetIsReady(item)
       : activeLocalEngine === "omnivoice-0.2.1-offline"
-        ? item?.omnivoice_ready === true || item?.voice?.omnivoice_ready === true
-        : presetIsReady(item);
+        ? item?.voice?.engines
+          ? item.voice.engines.includes("omnivoice")
+          : item?.omnivoice_ready === true || item?.voice?.omnivoice_ready === true
+        : activeLocalEngine === "libra-tts-0.1.1-offline"
+          ? item?.voice?.engines?.includes("libra") === true
+          : item?.voice?.engines
+            ? item.voice.engines.includes("zonos3")
+            : presetIsReady(item);
   async function refresh() {
     let localBooks: any;
     try {
@@ -306,6 +455,11 @@ function App() {
           ? voiceResult.value
           : { voices: [], default_preset_id: "", voice_cloning: false };
       if (typeof v.engine === "string") setServerEngine(v.engine);
+      if (v.default_preset_ids && typeof v.default_preset_ids === "object") {
+        setServerPresetDefaults(v.default_preset_ids);
+      } else if (v.engine && v.default_preset_id) {
+        setServerPresetDefaults((current) => ({ ...current, [v.engine]: v.default_preset_id }));
+      }
       const engines = Array.isArray(v.engines) ? v.engines : [];
       setServerEngineChoices(engines);
       setSelectedServerEngine((current) => {
@@ -916,16 +1070,26 @@ function App() {
               >
                 音频版本 <small>{artifacts.length}</small>
               </button>
+              <button
+                className={tab === "voice-design" ? "active" : ""}
+                onClick={() => setTab("voice-design")}
+              >
+                MiniMax 音色设计
+              </button>
             </div>
             <span className="tiny-label">
-              {manifest
+              {tab === "voice-design"
+                ? "Voice Design · T2A · 本地试听"
+                : manifest
                 ? manifest.complete
                   ? "完整章节"
                   : "开头试听"
                 : "UTF-16 原文同步"}
             </span>
           </div>
-          {current ? (
+          {tab === "voice-design" ? (
+            <MiniMaxVoiceDesignPanel />
+          ) : current ? (
             <>
               <div className="reader-body">
                 {tab === "text" ? (
@@ -1055,6 +1219,17 @@ function App() {
           )}
         </section>
         <aside className="settings panel">
+          {tab === "voice-design" ? (
+            <div className="design-side">
+              <div className="panel-heading"><span><Icon name="wave" /> MiniMax</span><small>02</small></div>
+              <h3>先设计，再合成</h3>
+              <p>音色设计返回一个可复用的 voice_id。先试听，再用 Speech 2.8 生成正式朗读。</p>
+              <p>试听语速和音量只作用于当前播放器。生成语速和音调会随 T2A 请求发送给 MiniMax。</p>
+              <div className="design-side-rule" />
+              <small>preview_text 最多 500 个字符<br />朗读文本最多 10000 个字符</small>
+            </div>
+          ) : (
+          <>
           <div className="panel-heading">
             <span>
               <Icon name="settings" /> 声音设置
@@ -1083,7 +1258,17 @@ function App() {
               <select
                 aria-label="本次合成引擎"
                 value={selectedServerEngine || serverEngine}
-                onChange={(e) => setSelectedServerEngine(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  const previous = selectedServerEngine || serverEngine;
+                  setPreset((current) => {
+                    // Preserve a deliberate custom voice; replace only the
+                    // previous engine's default with the new engine default.
+                    if (current && current !== serverPresetDefaults[previous]) return current;
+                    return serverPresetDefaults[next] || current;
+                  });
+                  setSelectedServerEngine(next);
+                }}
               >
                 {serverEngineChoices.map((engine) => (
                   <option key={engine.id} value={engine.id} disabled={engine.available === false}>
@@ -1307,6 +1492,8 @@ function App() {
           >
             <Icon name="download" size={15} /> 打包听书包（App 导入）
           </button>
+          </>
+          )}
         </aside>
       </main>
       <section className="queue panel">

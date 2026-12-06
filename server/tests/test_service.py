@@ -208,6 +208,8 @@ class ServiceTests(unittest.TestCase):
                 'clone:shuoshuxiansheng-zonos3-v2',
                 'clone:nianqingshuoshuren-zonos3-v2',
                 'clone:liluoshuoshuren-zonos3-v1',
+                'clone:upload-74aafeb754c30a3bdb9a0f0c',
+                'clone:xinpaishuoshuren-zonos3-v1',
             ],
             [v['speaker'] for v in caps['voices']],
         )
@@ -508,7 +510,7 @@ class ServiceTests(unittest.TestCase):
     def test_retry_and_split_use_distinct_seeds_and_keep_source_anchors(self):
         # Force the full passage to fail, then let each split child recover on
         # its second attempt. Verify queue-to-engine seeds and failure telemetry.
-        chapter = self.symbol_chapter("😀第一段文字在这里，后面的叙述还在继续，最后说完这句话。")
+        chapter = self.symbol_chapter("😀第一段文字就从这里慢慢讲起，后面的叙述还在继续，最后说完这句话。")
         generate = self.engine.generate
         seen = []
 
@@ -518,7 +520,7 @@ class ServiceTests(unittest.TestCase):
             for i, row in enumerate(rows):
                 seen.append(dict(row))
                 self.engine.last_execution[row["id"]] = {"seed": generation_seed(row, config), "audio_seconds": .5}
-                if not row["depth"] or row["attempt_number"] == 1:
+                if row["sentence_index"] >= 0 and (not row["depth"] or row["attempt_number"] == 1):
                     results[i] = RuntimeError("premature EOS")
             return results
 
@@ -583,7 +585,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual('succeeded',detail(self.db,later)['state'])
 
     def test_retry_of_failed_job_uses_new_seeds_and_only_regenerates_failed_content(self):
-        chapter = self.symbol_chapter("第一句话说完了。第二句话也说完了。")
+        chapter = self.symbol_chapter("第一句话说完了。第二句的前半段已经说完，第二句的后半段还要继续说。")
         generate = self.engine.generate
         self.engine.generate = lambda rows,c: [ValueError("内容校验未通过") if "第二" in r["original_text"] else generate([r],c)[0] for r in rows]
         job = submit(self.db,self.settings,self.request([chapter["id"]]),"retry-seeds")
@@ -627,6 +629,19 @@ class ServiceTests(unittest.TestCase):
         action(self.db, self.settings, other, "cancel")
         recover(self.db)
         self.assertEqual("cancelled", detail(self.db, other)["state"])
+
+    def test_gpu_queue_uses_reading_order_even_when_a_later_chapter_was_queued_first(self):
+        later = submit(self.db, self.settings, self.request([self.chapters[-1]["id"]]), "queue-later")
+        earlier = submit(self.db, self.settings, self.request([self.chapters[0]["id"]]), "queue-earlier")
+        now = time.time()
+        self.db.execute("UPDATE jobs SET created=? WHERE id=?", (now - 10, later))
+        self.db.execute("UPDATE jobs SET created=? WHERE id=?", (now, earlier))
+        first = claim(self.db, self.settings, "ordered-gpu", "gpu")
+        self.assertEqual(earlier, first["id"])
+        release(self.db, first, "succeeded")
+        second = claim(self.db, self.settings, "ordered-gpu", "gpu")
+        self.assertEqual(later, second["id"])
+        release(self.db, second, "queued")
 
     def test_preview_fairness_and_disk_pressure(self):
         normal = submit(self.db, self.settings, self.request(), "normal")

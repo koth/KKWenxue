@@ -2681,21 +2681,24 @@ pub fn source_manifest_revision(
         return Ok(format!("catalog-source-v1:{book_id}:{source_key}:missing"));
     };
     let mut stmt = conn.prepare(
-        "SELECT external_chapter_id,ordinal,source_title,COALESCE(body_sha256,'')
-         FROM source_chapters WHERE book_source_id=?1 ORDER BY ordinal",
+        "SELECT source_chapter_id,external_chapter_id,ordinal,source_title
+         FROM source_chapters WHERE book_source_id=?1 ORDER BY ordinal,source_chapter_id",
     )?;
     let rows = stmt.query_map(params![source.book_source_id], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
     })?;
     for row in rows {
-        let (id, ordinal, title, body) = row?;
-        hash.update(format!("{id}:{ordinal}:{title}:{body}\n").as_bytes());
+        let (internal_id, id, ordinal, title) = row?;
+        hash.update(format!("{internal_id}:{id}:{ordinal}:{title}\n").as_bytes());
     }
+    // Learning a fingerprint is not a text edit. Only a change to an
+    // existing fingerprint increments the content generation.
+    let generation: i64 = conn.query_row(
+        "SELECT COALESCE((SELECT updated_at FROM source_content_generations WHERE book_source_id=?1),0)",
+        params![source.book_source_id],
+        |r| r.get(0),
+    )?;
+    hash.update(generation.to_le_bytes());
     hash.update(source.source_revision.as_bytes());
     Ok(format!(
         "catalog-source-v1:{book_id}:{source_key}:{:x}",

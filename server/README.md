@@ -2,7 +2,7 @@
 
 本地 React 页面与 Python 启动器只读加载本地阅读器 SQLite；提交选中章节后，经复用的 SSH 隧道发送到 FastAPI，GPU worker 合成，CPU 导出器生成音频。
 
-正式合成默认使用 ZONOS3-Mini 的原生 C++ / GGML CUDA 引擎，提供林川、说书先生、青年说书人和利落说书人预置音色，默认利落说书人。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
+正式合成默认使用 ZONOS3-Mini 的原生 C++ / GGML CUDA 引擎，提供林川、说书先生、青年说书人、利落说书人和干练说书人预置音色；ZONOS3 默认利落说书人，OmniVoice 默认说书先生，用户显式选择的其他音色不会因切换引擎被覆盖。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
 
 服务端也支持离线 OmniVoice。GPU worker 会使用独立的 `.omnivoice-venv` 常驻进程加载 `k2-fsa/OmniVoice`，不访问外网；如果把 `SHANYE_TTS_ENGINE` 设置为 `omnivoice-0.2.1-cuda`，它会成为默认引擎，工作台仍可为单次任务选择另一套已就绪的引擎。通过 `SHANYE_OMNIVOICE_PYTHON`、`SHANYE_OMNIVOICE_MODEL_PATH` 指定本地环境和模型目录；默认分别为 `/home/jetson/workspace/shanye-tts-service/.omnivoice-venv/bin/python` 与 `/home/jetson/workspace/omnivoice-model`。`SHANYE_OMNIVOICE_STEPS=16` 为默认步数，设为 32 可换取更高质量；Jetson Orin Nano 8GB 使用 `SHANYE_OMNIVOICE_BATCH_SIZE=1` 避免首次声线编码与合成峰值 OOM，大显存主机才可调为 2；`SHANYE_OMNIVOICE_FLASHINFER=1` 在环境具备 FlashInfer 时启用加速，缺少依赖会自动回退；8GB Jetson 的 `SHANYE_OMNIVOICE_CUDA_GRAPH_BUCKETS=16` 使用单一时长桶，避免按文本长度无限缓存 Graph，超出桶的片段自动回退到非 Graph 路径。参考音频 prompt 在常驻进程内按音色缓存，避免每个分段重复编码；Jetson 默认 `SHANYE_OMNIVOICE_AUDIO_TOKENIZER_DEVICE=cpu`，将声线编码和音频解码移出 CUDA 分配器。启用 FlashInfer 时运行 `SHANYE_OMNIVOICE_FLASHINFER=1 bash server/setup_omnivoice.sh`，会安装 Jetson 兼容版本、固定 revision 的上游接入模块及用户态 CURAND 头文件。
 
@@ -35,6 +35,8 @@ uv venv --python 3.11 .venv
 uv pip sync --python .venv/bin/python server/requirements-dev-lock.txt
 .venv/bin/python -m local.launcher --open
 ```
+
+只使用本机书库和离线试听时，运行 `.venv/bin/python -m local.launcher --offline --open`。`--offline` 会关闭 SSH 连接和后台重试。
 
 页面是 `http://127.0.0.1:17861`，SSH 转发使用本地 `17860`。远程请求共享一个转发，底层 OpenSSH 共享控制连接。默认连接 `jetson@192.168.3.33`；密钥由 OpenSSH 处理，浏览器只拿短期本地会话凭据。启动器关闭不取消服务器任务。
 
@@ -106,7 +108,7 @@ systemctl --user status shanye-tts-api shanye-tts-cpu shanye-tts-gpu
 
 浏览目录、搜索、范围解析和原文预览均在本机完成。开发前端 `http://127.0.0.1:5173` 已代理 `/session`、`/api` 到启动器 `17861`，启动器仍负责持有服务凭据和本地写入校验。
 
-服务器在线时，提交试听/合成才发送选中章节的原文及版本信息，服务器重新校验哈希和 UTF-16 分段，保存任务所需快照。服务器离线时，「先试听一段」使用本机离线引擎直接生成本地 WAV；该路径只保留内存中的离线试听任务，不支持完整章节队列、暂停/继续或 ZIP 导出。默认引擎为 ZONOS3 GGML CPU，也可在工作台的「离线试听引擎」中选择 OmniVoice。OmniVoice 使用 `sounds/` 下的参考音频和同名 `.txt` 逐字稿，运行在独立的 `.venv-omnivoice` CUDA 环境，不连接远端服务；安装依赖和模型后，工作台会在启动时显示可用状态。安装命令为 `powershell -ExecutionPolicy Bypass -File local/setup_omnivoice.ps1`，模型固定下载到 `tmp/omnivoice-model`。该路径仍只支持单章试听，不会自动下载依赖或模型。预估在临时数据库计算，不向正式数据库导入书籍。工作台的日常书库来自本地缓存；仅在用户点击服务器拉取入口时读取服务端书目与选定原文。服务端保存在线任务、片段缓存、成品及其对应原文版本。
+服务器在线时，提交试听/合成才发送选中章节的原文及版本信息，服务器重新校验哈希和 UTF-16 分段，保存任务所需快照。服务器离线时，「先试听一段」使用本机离线引擎直接生成本地 WAV；该路径只保留内存中的离线试听任务，不支持完整章节队列、暂停/继续或 ZIP 导出。默认引擎为 ZONOS3 GGML CPU，也可在工作台的「离线试听引擎」中选择 OmniVoice 或 Libra-TTS。OmniVoice 使用 `sounds/` 下的参考音频和同名 `.txt` 逐字稿，运行在独立的 `.venv-omnivoice` CUDA 环境，不连接远端服务；安装依赖和模型后，工作台会在启动时显示可用状态。安装命令为 `powershell -ExecutionPolicy Bypass -File local/setup_omnivoice.ps1`，模型固定下载到 `tmp/omnivoice-model`。Apple Silicon 可运行 `bash local/setup_libra_tts.sh` 准备 `Ekam/Libra-TTS` 的 MLX 模型，工作台随后提供其八个内置音色；Libra-TTS 不使用参考音频克隆。该路径仍只支持单章试听，不会自动下载依赖或模型。预估在临时数据库计算，不向正式数据库导入书籍。工作台的日常书库来自本地缓存；仅在用户点击服务器拉取入口时读取服务端书目与选定原文。服务端保存在线任务、片段缓存、成品及其对应原文版本。
 
 网页支持 `914,916-919`、目录勾选与标题搜索；章号与物理顺序分别保存，同号单章需明确选择，范围包含所有同号源章节。
 

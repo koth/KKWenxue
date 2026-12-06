@@ -22,6 +22,7 @@ import com.kkwenxue.shanye.data.AudioCue
 import com.kkwenxue.shanye.data.ChineseScript
 import com.kkwenxue.shanye.data.ChineseScriptConverter
 import com.kkwenxue.shanye.data.RelayConnection
+import com.kkwenxue.shanye.data.SynthesisPayload
 
 private fun localTtsSha256(value: String): String = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
     .joinToString("") { "%02x".format(it) }
@@ -733,7 +734,7 @@ class LocalTtsRuntime(context: Context, val modelPack: LocalTtsModelPack = Local
 
     companion object {
         const val SAMPLE_RATE = 44100
-        const val DEFAULT_VOICE_ID = "clone-shuoshuxiansheng-zonos3-v2"
+        const val DEFAULT_VOICE_ID = SynthesisPayload.XINPAI_VOICE_ID
         const val PAUSE_RULE_REVISION = "phrase-pauses-v1-tts-text-normalization-v4"
         private const val MIN_FREE_BYTES = 128L * 1024 * 1024
         private const val RESOURCE_WAIT_TIMEOUT_MS = 15_000L

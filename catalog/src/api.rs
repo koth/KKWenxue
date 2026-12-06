@@ -29,9 +29,19 @@ pub struct AppState {
     pub relay_url: String,
     pub relay_token: String,
     pub relay_client: reqwest::Client,
+    pub chapter_client: reqwest::Client,
     pub source_url: String,
     pub chapter_cache: Arc<Mutex<ChapterCache>>,
     pub chapter_fetches: Arc<Mutex<HashMap<ChapterKey, std::sync::Weak<Mutex<()>>>>>,
+}
+
+pub fn chapter_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
 }
 
 pub type ChapterKey = (i64, String, String);
@@ -591,7 +601,7 @@ async fn check_book_source(
             Err(_) => continue,
         };
         let response = match st
-            .relay_client
+            .chapter_client
             .get(format!("{}{}", base_url.trim_end_matches('/'), path))
             .header("User-Agent", "shanye-catalog/0.2")
             .send()
@@ -1769,16 +1779,18 @@ async fn source_chapter_body(
             "该来源章节目录已更新，请刷新目录",
         ));
     }
-    let cached = get_cached_source_chapter(
-        st,
-        id,
-        source_key,
-        &binding,
-        &external_chapter_id,
-        &title,
-        &revision,
-    )
-    .await?;
+    let cached = match get_cached_source_chapter(
+        st, id, source_key, &binding, &external_chapter_id, &title, &revision,
+    ).await {
+        Ok(chapter) => chapter,
+        Err(error) if error.code == "source_google_redirect" => {
+            match try_backup_chapter(st, &binding, &external_chapter_id, &title, &revision).await? {
+                Some(chapter) => chapter,
+                None => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
     let etag = cached.etag.clone();
     if headers.get("If-None-Match").and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
@@ -1808,6 +1820,66 @@ async fn source_chapter_body(
     Ok(out)
 }
 
+async fn try_backup_chapter(
+    st: &AppState,
+    primary: &db::BookSourceRow,
+    external: &str,
+    title: &str,
+    revision: &str,
+) -> Result<Option<CachedChapter>, CatalogError> {
+    let (backup, alternate_id, alternate_title, expected_hash, backup_revision) = {
+        let conn = st.db.lock().await;
+        let Some((_, _, _, ordinal, expected_hash)) = db::source_chapter_by_external_id(
+            &conn, primary.book_id, &primary.source_key, external,
+        ).map_err(CatalogError::db)? else { return Ok(None) };
+        let normalize = db::normalize_catalog_text;
+        let title_key = normalize(title);
+        if title_key.is_empty() || normalize(&primary.source_author).is_empty() { return Ok(None) }
+        let mut stmt = conn.prepare(
+            "SELECT external_chapter_id,source_title,ordinal FROM source_chapters WHERE book_source_id=?1",
+        ).map_err(CatalogError::db)?;
+        let matching = |source_id: i64, stmt: &mut rusqlite::Statement<'_>| -> rusqlite::Result<Vec<(String, String, i64)>> {
+            let rows = stmt.query_map([source_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?;
+            rows.filter_map(|row| match row {
+                Ok(row) if normalize(&row.1) != title_key => None,
+                other => Some(other),
+            }).collect()
+        };
+        if matching(primary.book_source_id, &mut stmt).map_err(CatalogError::db)?.len() != 1 { return Ok(None) }
+        let mut selected = None;
+        for backup in db::book_sources(&conn, primary.book_id).map_err(CatalogError::db)? {
+            if backup.source_key == primary.source_key || backup.binding_state != "confirmed"
+                || normalize(&backup.source_title) != normalize(&primary.source_title)
+                || normalize(&backup.source_author) != normalize(&primary.source_author) { continue }
+            let matches = matching(backup.book_source_id, &mut stmt).map_err(CatalogError::db)?;
+            if let [(alternate_id, alternate_title, alternate_ordinal)] = matches.as_slice() {
+                if *alternate_ordinal == ordinal {
+                    let backup_revision = db::source_manifest_revision(&conn, primary.book_id, &backup.source_key)
+                        .map_err(CatalogError::db)?;
+                    selected = Some((backup, alternate_id.clone(), alternate_title.clone(), expected_hash.clone(), backup_revision));
+                    break;
+                }
+            }
+        }
+        let Some(selected) = selected else { return Ok(None) };
+        selected
+    };
+    let Ok(Ok(mut chapter)) = tokio::time::timeout(std::time::Duration::from_secs(8),
+        get_cached_source_chapter(st, primary.book_id, &backup.source_key, &backup, &alternate_id, &alternate_title, &backup_revision),
+    ).await else { return Ok(None) };
+    if expected_hash.as_ref().is_some_and(|expected| expected != &chapter.sha256) { return Ok(None) }
+    let conn = st.db.lock().await;
+    if db::source_manifest_revision(&conn, primary.book_id, &primary.source_key).map_err(CatalogError::db)? != revision
+        || !db::find_book_source(&conn, primary.book_id, &primary.source_key).map_err(CatalogError::db)?
+            .is_some_and(|source| source.binding_state == "confirmed" && source.book_source_id == primary.book_source_id)
+    {
+        return Err(CatalogError::new(StatusCode::CONFLICT, "chapter", "stale_revision", "章节目录已更新，请刷新目录"));
+    }
+    chapter.revision = revision.to_string();
+    // Keep the backup ETag in a distinct namespace; never populate the primary server cache.
+    Ok(Some(chapter))
+}
+
 async fn get_cached_source_chapter(
     st: &AppState,
     book_id: i64,
@@ -1835,19 +1907,16 @@ async fn get_cached_source_chapter(
     if let Some(value) = st.chapter_cache.lock().await.get(&key) {
         return Ok(value);
     }
+    let mut fallback = None;
     {
         let conn = st.db.lock().await;
         let cached = conn
             .query_row(
-                "SELECT body,sha256,updated_at FROM source_chapter_bodies
-                 WHERE book_source_id=?1 AND external_chapter_id=?2
-                   AND source_revision=?3 AND updated_at>?4",
-                rusqlite::params![
-                    binding.book_source_id,
-                    external_chapter_id,
-                    binding.source_revision,
-                    now() - 21600
-                ],
+                "SELECT b.body,b.sha256,b.updated_at FROM source_chapter_bodies b
+                 JOIN source_chapters c USING(book_source_id,external_chapter_id)
+                 WHERE b.book_source_id=?1 AND b.external_chapter_id=?2
+                   AND b.source_revision=?3 AND (c.body_sha256 IS NULL OR c.body_sha256=b.sha256)",
+                rusqlite::params![binding.book_source_id, external_chapter_id, binding.source_revision],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1860,26 +1929,35 @@ async fn get_cached_source_chapter(
             .map_err(CatalogError::db)?;
         if let Some((body, sha, updated)) = cached {
             if format!("{:x}", Sha256::digest(body.as_bytes())) == sha {
-                return Ok(CachedChapter {
+                let cached = CachedChapter {
                     revision: revision.to_string(),
                     body,
                     sha256: sha.clone(),
                     etag: format!("\"{source_key}:{external_chapter_id}:{sha}\""),
                     updated_at: updated as u64,
-                });
+                };
+                if updated > now() - 21600 {
+                    return Ok(cached);
+                }
+                fallback = Some(cached);
             }
         }
     }
-    let value = fetch_source_chapter(
-        st,
-        book_id,
-        source_key,
-        binding,
-        external_chapter_id,
-        title,
-        revision,
+    let value = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        fetch_source_chapter(st, book_id, source_key, binding, external_chapter_id, title, revision),
     )
-    .await?;
+    .await
+    .map_err(|_| CatalogError::new(
+        StatusCode::GATEWAY_TIMEOUT, "chapter", "source_unavailable", "书源响应超时，请稍后重试",
+    )).and_then(|result| result);
+    let value = match value {
+        Ok(value) => value,
+        Err(error) if matches!(error.status, StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT) => {
+            return fallback.ok_or(error);
+        }
+        Err(error) => return Err(error),
+    };
     st.chapter_cache.lock().await.insert(key, value.clone());
     Ok(value)
 }
@@ -1934,7 +2012,7 @@ async fn fetch_source_chapter(
             ));
         }
         let response = st
-            .relay_client
+            .chapter_client
             .get(format!("{}{}", base_url.trim_end_matches('/'), path))
             .header("User-Agent", "shanye-catalog/0.2")
             .send()
@@ -1948,6 +2026,14 @@ async fn fetch_source_chapter(
                 )
             })?;
         let status = response.status().as_u16();
+        if response.status().is_redirection() && response.headers().get("location")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| response.url().join(value).ok())
+            .is_some_and(|url| matches!(url.host_str(), Some("www.google.com" | "google.com")))
+        {
+            return Err(CatalogError::new(StatusCode::BAD_GATEWAY, "chapter",
+                "source_google_redirect", "当前书源拒绝了中转请求"));
+        }
         let final_url = response.url().to_string();
         let body = response.text().await.map_err(|_| {
             CatalogError::new(
@@ -3171,6 +3257,7 @@ mod tests {
             relay_url: format!("http://{addr}"),
             relay_token: "test-token".into(),
             relay_client: reqwest::Client::new(),
+            chapter_client: chapter_http_client().unwrap(),
             source_url: "https://www.suduguu.com".into(),
             chapter_cache: Arc::new(Mutex::new(ChapterCache::default())),
             chapter_fetches: Arc::new(Mutex::new(HashMap::new())),
@@ -3613,6 +3700,99 @@ mod tests {
             .unwrap();
         assert_eq!(status.status(), StatusCode::OK);
         assert_eq!(status.json::<Value>().await.unwrap()["bookId"], 8);
+    }
+
+    #[tokio::test]
+    async fn source_chapter_downloads_keep_revision_until_body_changes() {
+        let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = Router::new().route(
+            "/77/{page}",
+            get(|State(edited): State<Arc<std::sync::atomic::AtomicBool>>| async move {
+                if edited.load(Ordering::SeqCst) { "<div class='con'><p>修改正文</p></div>" }
+                else { "<div class='con'><p>原文</p></div>" }
+            }),
+        ).with_state(edited.clone());
+        let st = start_mock(source).await;
+        let (book_id, binding, revision) = {
+            let conn = st.db.lock().await;
+            db::init(&conn).unwrap();
+            db::ensure_source(&conn, "sudugu520", "测试", &st.relay_url, 10).unwrap();
+            let detail = crate::sources::ExternalDetail {
+                external_book_id: "77".into(), title: "测试书".into(), author: "作者".into(),
+                category: String::new(), status: String::new(), words_text: String::new(),
+                words: 0, last_update_at: String::new(), latest_external_chapter_id: Some("2".into()),
+                latest_chapter: "第二章".into(), chapter_no: 2,
+                chapters: ["第一章", "第二章"].into_iter().enumerate().map(|(ordinal, title)|
+                    crate::sources::ExternalChapter {
+                        external_chapter_id: (ordinal + 1).to_string(), ordinal, title: title.into(),
+                    }).collect(),
+            };
+            let id = db::upsert_source_detail(&conn, "sudugu520", &detail).unwrap();
+            (id, db::find_book_source(&conn, id, "sudugu520").unwrap().unwrap(),
+                db::source_manifest_revision(&conn, id, "sudugu520").unwrap())
+        };
+        let (one, two) = tokio::join!(
+            get_cached_source_chapter(&st, book_id, "sudugu520", &binding, "1", "第一章", &revision),
+            get_cached_source_chapter(&st, book_id, "sudugu520", &binding, "2", "第二章", &revision),
+        );
+        assert_eq!(one.unwrap().revision, revision);
+        assert_eq!(two.unwrap().revision, revision);
+        st.chapter_cache.lock().await.entries.clear();
+        st.db.lock().await.execute("DELETE FROM source_chapter_bodies", []).unwrap();
+        edited.store(true, Ordering::SeqCst);
+        let changed = get_cached_source_chapter(&st, book_id, "sudugu520", &binding, "1", "第一章", &revision).await.unwrap();
+        assert_ne!(changed.revision, revision);
+    }
+
+    #[tokio::test]
+    async fn chapter_google_redirect_uses_backup_with_original_identity() {
+        let upstream = Router::new()
+            .route("/77/1.html", get(|| async { axum::response::Redirect::temporary("https://www.google.com/") }))
+            .route("/77/2.html", get(|| async { axum::response::Redirect::temporary("/unrelated") }))
+            .route("/77/3.html", get(|| async { axum::response::Redirect::temporary("https://www.google.com/") }))
+            .route("/88/1.html", get(|| async { "<div class='con'><p>备用正文</p></div>" }));
+        let st = start_mock(upstream).await;
+        let (book_id, revision, ids) = {
+            let conn = st.db.lock().await;
+            db::init(&conn).unwrap();
+            for (key, external) in [("sudugu520", "77"), ("suduguu", "88")] {
+                db::ensure_source(&conn, key, key, &st.relay_url, 10).unwrap();
+                let detail = crate::sources::ExternalDetail {
+                    external_book_id: external.into(), title: "测试书".into(), author: "作者".into(),
+                    category: String::new(), status: String::new(), words_text: String::new(),
+                    words: 0, last_update_at: String::new(), latest_external_chapter_id: None,
+                    latest_chapter: String::new(), chapter_no: 3,
+                    chapters: ["第一章", "第二章", "第三章"].into_iter().enumerate().map(|(ordinal, title)|
+                        crate::sources::ExternalChapter { external_chapter_id: (ordinal + 1).to_string(), ordinal, title: title.into() }
+                    ).collect(),
+                };
+                db::upsert_source_detail(&conn, key, &detail).unwrap();
+            }
+            let id = db::find_external_book(&conn, "sudugu520", "77").unwrap().unwrap().book_id;
+            let items = db::source_chapters(&conn, id, "sudugu520", 10, None).unwrap();
+            (id, db::source_manifest_revision(&conn, id, "sudugu520").unwrap(),
+                items.iter().map(|item| item["chapterId"].as_i64().unwrap()).collect::<Vec<_>>())
+        };
+        let params = ChapterParams { source: None, revision: Some(revision.clone()) };
+        let fetch = |id| source_chapter_body(&st, book_id, id, "sudugu520", &params, HeaderMap::new());
+        let response = fetch(ids[0]).await.unwrap();
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["sourceKey"], "sudugu520");
+        assert_eq!(body["externalBookId"], "77");
+        assert_eq!(body["revision"], revision);
+        assert_eq!(body["body"], "备用正文");
+        assert_eq!(fetch(ids[1]).await.err().unwrap().code, "source_rejected");
+        assert_eq!(fetch(ids[2]).await.err().unwrap().code, "source_google_redirect");
+    }
+
+    #[tokio::test]
+    async fn chapter_origin_redirect_is_not_followed() {
+        let st = start_mock(Router::new().route("/chapter", get(|| async {
+            axum::response::Redirect::temporary("/unrelated")
+        }))).await;
+        let response = st.chapter_client.get(format!("{}/chapter", st.relay_url)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers()["location"], "/unrelated");
     }
 
     #[tokio::test]

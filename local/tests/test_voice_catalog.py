@@ -34,7 +34,7 @@ class VoiceCatalogTests(unittest.TestCase):
             (root / "林川.txt").write_text("这是林川的逐字稿", encoding="utf-8")
             (root / "未编码.mp3").write_bytes(b"reference")
 
-            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root)
+            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root, custom_root=root / "custom")
             items = catalog.presets(OfflineRemote())["items"]
 
             self.assertEqual({"林川", "未编码"}, {item["name"] for item in items})
@@ -51,7 +51,7 @@ class VoiceCatalogTests(unittest.TestCase):
             (root / "说书先生.mp3").write_bytes(b"reference")
             np.save(root / "说书先生.codes.npy", np.zeros((4, 10), dtype=np.int32))
 
-            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root)
+            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root, custom_root=root / "custom")
             voices = catalog.voices(OfflineRemote())
 
             self.assertEqual(1, len(voices["voices"]))
@@ -60,13 +60,25 @@ class VoiceCatalogTests(unittest.TestCase):
             )
             self.assertTrue(voices["voices"][0]["ready"])
 
+    def test_libra_builtin_voices_are_exposed_only_when_enabled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root, custom_root=root / "custom")
+            catalog.set_libra_available(True)
+
+            voices = catalog.voices(OfflineRemote())["voices"]
+            libra = next(item for item in voices if item["preset_id"] == "libra-bob")
+            self.assertEqual(["libra"], libra["engines"])
+            self.assertEqual("bob", libra["libra_voice"])
+            self.assertTrue(catalog.entry("libra-bob")["libra_ready"])
+
     def test_invalid_codes_are_visible_but_cannot_be_published(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "坏音色.mp3").write_bytes(b"reference")
             (root / "坏音色.codes.npy").write_bytes(b"not a numpy file")
 
-            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root)
+            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root, custom_root=root / "custom")
             item = catalog.presets(OfflineRemote())["items"][0]
             self.assertFalse(item["ready"])
             with self.assertRaisesRegex(ValueError, "预编码文件无效"):

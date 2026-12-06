@@ -30,7 +30,7 @@ class LazyReadingInstrumentedTest {
         override fun openOrCreateDatabase(name:String,mode:Int,factory:SQLiteDatabase.CursorFactory?,handler:DatabaseErrorHandler?)=SQLiteDatabase.openDatabase(getDatabasePath(name).path,factory,SQLiteDatabase.CREATE_IF_NECESSARY,handler)
     }
     private fun book(count:Int=3,revision:String="r1")=Book("online:catalog:77","在线测试书","作者","测试","","",1,(0 until count).map{Chapter("online:catalog:77:chapter:source:${it+1}","第${it+1}章","")},"catalog",77,revision,1,revision)
-    private class Server(val handler:(String)->JSONObject):Closeable {
+    private class Server(val status: (String) -> Int = { 200 }, val handler:(String)->Any):Closeable {
         val socket=ServerSocket(0)
         val hits=AtomicInteger()
         val client=CatalogClient("http://127.0.0.1:${socket.localPort}")
@@ -41,14 +41,208 @@ class LazyReadingInstrumentedTest {
                     val path=reader.readLine().split(" ")[1]
                     while(!reader.readLine().isNullOrEmpty()){}
                     hits.incrementAndGet()
+                    val responseStatus = status(path)
                     val bytes=handler(path).toString().toByteArray()
-                    peer.getOutputStream().apply { write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray());write(bytes);flush() }
+                    peer.getOutputStream().apply { write("HTTP/1.1 $responseStatus Test\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray());write(bytes);flush() }
                 }
             }catch(_:Exception){if(socket.isClosed)break}
         }.apply{isDaemon=true;start()}
         override fun close(){socket.close();thread.join(1000)}
     }
     private fun content(source:Long=1,body:String="春风吹过了山岗。\n\n这是足够长的正文，用来检查书签的位置。",revision:String="r1")=JSONObject().put("bookId",77).put("sourceId",source).put("chapterId","online:catalog:77:chapter:source:$source").put("revision",revision).put("body",body).put("bytes",body.toByteArray().size).put("sha256",syncSha256(body))
+
+    @Test fun directChapterRequiresTypedRelayErrorAndUsesExactSourceIdentity() = runBlocking {
+        val ctx = context()
+        val refs = directBook()
+        BookDatabase(ctx).use { it.save(refs) }
+        val directHits = AtomicInteger()
+        val body = "春风吹过了山岗。"
+        val store = OnlineChapterStore(ctx, 1024 * 1024, DirectChapterSource { url, _ ->
+            assertEquals("https://www.suduguu.com/448/765.html", url)
+            directHits.incrementAndGet()
+            directPage(body)
+        })
+        Server(status = { if (it.contains("/chapters/")) 502 else 200 }) { path ->
+            when {
+                path.contains("/chapters/") -> JSONObject().put("code", "source_google_redirect")
+                path.contains("/manifest?limit=1&cursor=0&revision=r1&source=suduguu") -> directManifest(refs, body)
+                else -> error("Unexpected Relay request: $path")
+            }
+        }.use { server ->
+            assertEquals(body, store.load(refs, 1, server.client, interactive = false).chapters[1].body)
+            assertEquals(body, store.load(refs, 1, server.client).chapters[1].body)
+            assertEquals(3, server.hits.get())
+            assertEquals(1, directHits.get())
+        }
+        val cache = BookDatabase(ctx).use { it.latestChapterCache(refs.id, refs.chapters[1].id, "suduguu") }
+        assertEquals(syncSha256(body), cache?.sha256)
+        assertNull(cache?.etag)
+    }
+
+    @Test fun otherRelayErrorsAndSuccessfulRelayResponsesNeverInvokeDirectSource() = runBlocking {
+        val ctx = context()
+        val refs = directBook()
+        BookDatabase(ctx).use { it.save(refs) }
+        val directHits = AtomicInteger()
+        val store = OnlineChapterStore(ctx, 1024 * 1024, DirectChapterSource { _, _ ->
+            directHits.incrementAndGet()
+            directPage("错误")
+        })
+        for (code in listOf(null, "source_rejected", "source_unavailable", "source_http", "parse_failed")) {
+            Server(status = { 502 }) {
+                JSONObject().put("error", "source_google_redirect").put("code", code)
+            }.use { server ->
+                val error = runCatching { store.load(refs, 1, server.client, force = true) }.exceptionOrNull()
+                assertEquals(code, (error as CatalogHttpException).code)
+                assertEquals(1, server.hits.get())
+            }
+        }
+        Server { content(2).put("chapterId", refs.chapters[1].id).put("sourceKey", "suduguu") }.use { server ->
+            assertTrue(store.load(refs, 1, server.client, force = true).chapters[1].body.isNotBlank())
+            assertEquals(1, server.hits.get())
+        }
+        assertEquals(0, directHits.get())
+    }
+
+    @Test fun directChapterRejectsStaleManifestAndMismatchedHashOrLocalBinding() = runBlocking {
+        for (failure in listOf("revision", "source", "externalId", "hash", "localBinding")) {
+            val ctx = context()
+            val refs = directBook()
+            BookDatabase(ctx).use { it.save(refs) }
+            val hit = AtomicInteger()
+            val store = OnlineChapterStore(ctx, 1024 * 1024, DirectChapterSource { _, _ ->
+                hit.incrementAndGet()
+                if (failure == "localBinding") BookDatabase(ctx).use { it.save(refs.copy(remoteSource = "sudugu520")) }
+                directPage("原站正文。")
+            })
+            Server(status = { if (it.contains("/chapters/")) 502 else 200 }) { path ->
+                if (path.contains("/chapters/")) JSONObject().put("code", "source_google_redirect")
+                else directManifest(refs, if (failure == "hash") "错误正文。" else "原站正文。").apply {
+                    when (failure) {
+                        "revision" -> put("revision", "r2")
+                        "source" -> put("sourceKey", "sudugu520")
+                        "externalId" -> getJSONArray("items").getJSONObject(0).remove("externalChapterId")
+                    }
+                }
+            }.use { server ->
+                assertTrue(failure, runCatching { store.load(refs, 1, server.client, force = true) }.isFailure)
+                assertEquals(failure, if (failure in listOf("hash", "localBinding")) 1 else 0, hit.get())
+                assertNull(store.cached(refs, 1))
+            }
+        }
+    }
+
+    private fun directBook(): Book = book(2).let { sample ->
+        sample.copy(remoteSource = "suduguu", chapters = sample.chapters.mapIndexed { index, ref ->
+            ref.copy(id = "online:catalog:77:chapter:${991 + index}")
+        })
+    }
+
+    private fun directManifest(book: Book, body: String): JSONObject = JSONObject().put("bookId", 77)
+        .put("sourceKey", "suduguu").put("externalBookId", "448").put("revision", "r1").put("chapterCount", 2)
+        .put("items", JSONArray().put(JSONObject().put("chapterId", 992).put("sourceId", 1234)
+            .put("externalChapterId", "765").put("index", 1).put("title", book.chapters[1].title)
+            .put("bodySha256", syncSha256(body))))
+
+    private fun directPage(body: String) = org.jsoup.Jsoup.parse("""
+        <div class="submenu"><h1><a href="/448/">在线测试书</a> &gt; 第2章</h1></div>
+        <div class="con"><p>$body</p></div>
+        <div class="prenext"><a href="/448/#dir">目录</a></div>
+    """.trimIndent())
+
+    @Test fun upstreamFailuresAreSharedAndExplicitRetryProbesImmediately() = runBlocking {
+        val fixtures = listOf(502 to null, 503 to "source_unavailable", 403 to "source_rejected")
+        for ((status, code) in fixtures) {
+            val ctx = context()
+            val refs = book().copy(remoteSource = "suduguu")
+            BookDatabase(ctx).use { it.save(refs) }
+            Server(status = { if (it.contains("/chapters/1?") && !it.contains("revision=r2")) status else 200 }) { path ->
+                val id = path.substringAfter("/chapters/").substringBefore('?').toLong()
+                when {
+                    id != 1L -> content(id)
+                    path.contains("revision=r2") -> content(revision = "r2")
+                    code == null -> "<html>Bad Gateway</html>"
+                    else -> JSONObject().put("error", "x".repeat(300)).put("code", code)
+                }
+            }.use { server ->
+                val first = runCatching {
+                    OnlineChapterStore(ctx).loadWithManifestRecovery(refs, 0, server.client, interactive = false)
+                }.exceptionOrNull() as CatalogHttpException
+                assertEquals(status, first.status)
+                assertEquals(code, first.code)
+                assertTrue(runCatching { OnlineChapterStore(ctx).loadWithManifestRecovery(refs, 0, server.client) }.isFailure)
+                assertEquals(1, server.hits.get())
+                assertTrue(runCatching { OnlineChapterStore(ctx).loadWithManifestRecovery(refs, 0, server.client, force = true) }.isFailure)
+                assertEquals(2, server.hits.get())
+                assertTrue(OnlineChapterStore(ctx).load(refs, 1, server.client).chapters[1].body.isNotBlank())
+                val updated = refs.copy(activeRevision = "r2")
+                BookDatabase(ctx).use { it.save(updated) }
+                assertTrue(OnlineChapterStore(ctx).load(updated, 0, server.client).chapters[0].body.isNotBlank())
+                assertEquals(4, server.hits.get())
+            }
+        }
+    }
+
+    @Test fun staleRevisionRefreshesOnceAndRemapsByTitle() = runBlocking {
+        val ctx = context()
+        val refs = book(2).copy(remoteSource = "suduguu")
+        BookDatabase(ctx).use { it.save(refs) }
+        Server(status = { if (it.contains("/chapters/") && it.contains("revision=r1")) 409 else 200 }) { path ->
+            when {
+                path.contains("/manifest") -> JSONObject().put("bookId", 77).put("revision", "r2")
+                    .put("items", JSONArray()
+                        .put(JSONObject().put("chapterId", 22).put("index", 0).put("title", "第2章"))
+                        .put(JSONObject().put("chapterId", 11).put("index", 1).put("title", "第1章")))
+                path.contains("revision=r1") -> JSONObject().put("code", "stale_revision")
+                else -> content(11, revision = "r2")
+            }
+        }.use { server ->
+            val (loaded, index) = OnlineChapterStore(ctx).loadWithManifestRecovery(refs, 0, server.client)
+            assertEquals(1, index)
+            assertEquals("r2", loaded.activeRevision)
+            assertTrue(loaded.chapters[index].body.isNotBlank())
+            assertEquals(3, server.hits.get())
+            assertEquals("r2", OnlineChapterStore(ctx).refreshManifest(refs, server.client).activeRevision)
+            assertEquals(3, server.hits.get())
+        }
+    }
+
+    @Test fun sameManifestDoesNotTriggerAnotherChapterRequestOrRewrite() = runBlocking {
+        val ctx = context()
+        val refs = book(1).copy(remoteSource = "suduguu", chapters = listOf(Chapter("online:catalog:77:chapter:1", "第1章", "")))
+        val chapterRequests = AtomicInteger()
+        val manifestRequests = AtomicInteger()
+        BookDatabase(ctx).use { it.save(refs) }
+        Server(status = { if (it.contains("/manifest")) 200 else 409 }) { path ->
+            if (path.contains("/manifest")) {
+                manifestRequests.incrementAndGet()
+                JSONObject().put("bookId", 77).put("revision", "r1").put("items", JSONArray()
+                    .put(JSONObject().put("chapterId", 1).put("index", 0).put("title", "第1章")))
+            } else {
+                chapterRequests.incrementAndGet()
+                JSONObject().put("code", "stale_revision")
+            }
+        }.use { server ->
+            repeat(2) {
+                assertTrue(runCatching { OnlineChapterStore(ctx).loadWithManifestRecovery(refs, 0, server.client) }.isFailure)
+            }
+            assertEquals(2, chapterRequests.get())
+            assertEquals(1, manifestRequests.get())
+            assertEquals(refs, BookDatabase(ctx).use { it.load(refs.id).single() })
+        }
+    }
+
+    @Test fun ordinaryTransientChapterErrorStillRecovers() = runBlocking {
+        val ctx = context()
+        val refs = book()
+        val attempts = AtomicInteger()
+        Server(status = { if (attempts.incrementAndGet() == 1) 503 else 200 }) {
+            if (attempts.get() == 1) JSONObject().put("error", "temporarily busy") else content()
+        }.use { server ->
+            assertTrue(OnlineChapterStore(ctx).loadWithManifestRecovery(refs, 0, server.client).first.chapters[0].body.isNotBlank())
+            assertEquals(2, server.hits.get())
+        }
+    }
 
     @Test fun largeManifestNeverRequestsBodiesAndRejectsDuplicatePages() {
         Server { path ->
@@ -173,7 +367,7 @@ class LazyReadingInstrumentedTest {
     }
 
     @Test fun manifestTransactionPreservesUnchangedCacheAndMapsReorderedAnchors()=runBlocking {
-        val ctx=context();val original=book()
+        val ctx=context();val original=book().copy(remoteSource = "suduguu")
         BookDatabase(ctx).use{it.save(original)}
         val loaded=Server{path -> content(path.substringAfter("chapters/").substringBefore('?').toLong())}.use{server ->
             var b=OnlineChapterStore(ctx).load(original,0,server.client)
@@ -183,7 +377,7 @@ class LazyReadingInstrumentedTest {
         val refs=original.copy(activeRevision="r2",chapters=listOf(original.chapters[1].copy(title="已修改",bodySha256="f".repeat(64)),original.chapters[0],Chapter("online:catalog:77:chapter:source:4","新增章","")))
         BookDatabase(ctx).use { db ->
             assertTrue(runCatching{db.save(refs.copy(chapters=listOf(refs.chapters[0],refs.chapters[0])),original.activeRevision)}.isFailure)
-            assertNotNull(db.latestChapterCache(original.id,original.chapters[1].id))
+            assertNotNull(db.latestChapterCache(original.id,original.chapters[1].id, original.catalogSourceKey.orEmpty()))
             db.save(refs,original.activeRevision)
         }
         val active=BookDatabase(ctx).use{it.load(original.id).single()}
@@ -298,12 +492,13 @@ class LazyReadingInstrumentedTest {
     }
 
     @Test fun cacheEvictionKeepsUserProtectedChapters()=runBlocking {
-        val ctx=context();val refs=book()
+        val ctx=context();val refs=book().copy(remoteSource = "suduguu")
+        val sourceKey = refs.catalogSourceKey.orEmpty()
         BookDatabase(ctx).use{it.save(refs)}
         val store=OnlineChapterStore(ctx,100)
         Server{path->content(path.substringAfter("chapters/").substringBefore('?').toLong(),"正文".repeat(100))}.use { server ->
-            store.load(refs,0,server.client);store.protect(refs.id,refs.chapters[0].id)
-            store.protect(refs.id,refs.chapters[0].id,2);store.unprotect(refs.id,refs.chapters[0].id,2)
+            store.load(refs,0,server.client);store.protect(refs.id,refs.chapters[0].id,sourceKey=sourceKey)
+            store.protect(refs.id,refs.chapters[0].id,2,sourceKey);store.unprotect(refs.id,refs.chapters[0].id,2,sourceKey)
             store.load(refs,1,server.client)
             store.load(refs,2,server.client)
             assertNotNull(store.cached(refs,0));assertNull(store.cached(refs,1));assertNotNull(store.cached(refs,2))

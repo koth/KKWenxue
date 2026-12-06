@@ -35,9 +35,10 @@ class SynthesisRelayInstrumentedTest {
     }
     private val bookId="relay-test-${java.util.UUID.randomUUID()}"
     private val artifact=java.util.UUID.randomUUID().toString().replace("-","")
+    private val catalogId=(bookId.hashCode().toLong() and Int.MAX_VALUE.toLong()).coerceAtLeast(1)
     private val book=Book(bookId,"测试小说","作者","测试","","",0,listOf(
-        Chapter("$bookId-10","第10章：风声","风🌊很轻。\n\n雨停了！"),
-        Chapter("$bookId-12","第12章：灯下","灯亮了。")),remoteSource="catalog",remoteBookId=1L,activeRevision="fixture-v1",remoteLatestVersion="fixture-v1")
+        Chapter("online:catalog:$catalogId:chapter:10","第10章：风声","风🌊很轻。\n\n雨停了！"),
+        Chapter("online:catalog:$catalogId:chapter:12","第12章：灯下","灯亮了。")),remoteSource="suduguu",remoteBookId=catalogId,activeRevision="fixture-v1",remoteLatestVersion="fixture-v1")
     private val taskId="11111111-1111-4111-8111-111111111111"
     private fun clean() { context.root.deleteRecursively(); context.root.mkdirs() }
 
@@ -141,6 +142,93 @@ class SynthesisRelayInstrumentedTest {
         }
         clean()
     }
+    @Test fun bothEnginesUseXinPaiByDefaultAndAcceptExplicitVoiceChoices() {
+        val xinPai = "clone-xinpaishuoshuren-zonos3-v1"
+        for (engine in listOf(SynthesisPayload.DEFAULT_ENGINE, SynthesisPayload.OMNIVOICE_ENGINE)) {
+            val defaultVoice = SynthesisPayload.defaultVoice(engine)
+            assertEquals(xinPai, defaultVoice)
+            val defaultRequest = SynthesisPayload.create(book, listOf(0), defaultVoice,
+                "新派说书人", "voice-default", engine = engine)
+                .getJSONObject("payload").getJSONObject("request")
+            assertEquals(xinPai, defaultRequest.getString("voice_preset_version_id"))
+            assertEquals(engine, defaultRequest.getString("engine"))
+            val explicitRequest = SynthesisPayload.create(book, listOf(0), SynthesisPayload.GANLIAN_VOICE_ID,
+                "干练说书人", "voice-explicit", engine = engine)
+                .getJSONObject("payload").getJSONObject("request")
+            assertEquals(SynthesisPayload.GANLIAN_VOICE_ID, explicitRequest.getString("voice_preset_version_id"))
+        }
+    }
+
+    @Test fun multiChapterDispatchIsOrderedAndAFailedChapterDoesNotBlockTheNext() {
+        clean()
+        val submitted = mutableListOf<Pair<String, JSONObject>>()
+        HttpFixture { request ->
+            if (request.path == "/v1/tasks") {
+                val raw = JSONObject(String(request.body))
+                val id = java.util.UUID.randomUUID().toString()
+                submitted += raw.getJSONObject("payload").getJSONObject("request")
+                    .getJSONArray("chapter_ids").getString(0) to raw
+                val response = task(raw, ByteArray(0)).put("id", id)
+                    .put("state", "failed").put("error", "模拟本章失败")
+                Reply(body = response.toString().toByteArray())
+            } else {
+                val id = request.path.split("/")[3]
+                val raw = submitted.last { it.second.getJSONObject("payload").getJSONObject("request")
+                    .getString("book_id") == bookId }
+                Reply(body = task(raw.second, ByteArray(0)).put("id", id)
+                    .put("state", "failed").put("error", "模拟本章失败").toString().toByteArray())
+            }
+        }.use { server ->
+            val repository = SynthesisRepository(context)
+            repository.settings.save(server.config())
+            val prepared = repository.prepareBatch(server.config(), book, listOf(1, 0),
+                "narrator-uncle-fu-v1", "福叔")
+            assertEquals(2, prepared.keys.size)
+            assertEquals(2, prepared.keys.distinct().size)
+            assertEquals(book.chapters.map { it.title }, repository.pending(server.config().endpoint)
+                .map { it.title.substringAfter(" · ") })
+            val first = repository.delivery(prepared.keys[0])!!
+            val second = repository.delivery(prepared.keys[1])!!
+            assertEquals(first.groupId, second.groupId)
+            assertEquals(listOf(0, 1), listOf(first.groupPosition, second.groupPosition))
+            assertEquals(2, first.groupSize)
+            assertEquals(second.key, repository.nextPending(first.key)?.key)
+            // Delay the automatic successor so the test can invoke it explicitly.
+            repository.deliveryState(second.key, "waiting", "等待第一章结束",
+                nextAt = System.currentTimeMillis() + 60_000)
+            val runner = SynthesisDeliveryRunner(context, repository)
+            runner.step(first.key, books = { listOf(book) })
+            assertEquals("blocked", repository.delivery(first.key)!!.state)
+            assertEquals(second.key, repository.nextPending(first.key)?.key)
+            runner.step(second.key, books = { listOf(book) })
+            assertEquals("blocked", repository.delivery(second.key)!!.state)
+            assertNull(repository.nextPending(second.key))
+            assertEquals(book.chapters.map { it.id }, submitted.map { it.first })
+            assertEquals(2, submitted.map { it.second.getString("dedupe_key") }.distinct().size)
+            submitted.forEach { (_, raw) ->
+                val request = raw.getJSONObject("payload").getJSONObject("request")
+                assertEquals(1, request.getJSONArray("chapter_ids").length())
+                assertEquals(1, request.getJSONArray("inline_chapters").length())
+            }
+        }
+        clean()
+    }
+
+    @Test fun existingDeliveryRowsRemainIndependentAfterGroupMigration() {
+        clean()
+        val database = SQLiteDatabase.openOrCreateDatabase(File(context.noBackupFilesDir, "synthesis.sqlite"), null)
+        database.execSQL("CREATE TABLE deliveries (key TEXT PRIMARY KEY, endpoint TEXT NOT NULL, task_id TEXT, state TEXT NOT NULL DEFAULT 'waiting', phase TEXT NOT NULL DEFAULT '等待合成', received INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(endpoint,task_id))")
+        database.execSQL("INSERT INTO deliveries(key,endpoint) VALUES ('legacy','http://legacy')")
+        database.version = 2
+        database.close()
+        val delivery = SynthesisRepository(context).delivery("legacy")!!
+        assertEquals("", delivery.groupId)
+        assertEquals(0, delivery.groupPosition)
+        assertEquals(1, delivery.groupSize)
+        assertNull(SynthesisRepository(context).nextPending("legacy"))
+        clean()
+    }
+
     @Test fun manualSynthesisRetryKeepsOriginalPayloadAndDurableIdempotency() {
         clean();val data=bundle();val received=mutableListOf<JSONObject>()
         val original=task(SynthesisPayload.create(book,listOf(0),"clone-linchuan-zonos3-v1","林川","original",.9f),data)
@@ -161,6 +249,7 @@ class SynthesisRelayInstrumentedTest {
             assertEquals(received[0].toString(),received[1].toString())
             val submitted=received.last()
             assertEquals(taskId,submitted.getJSONObject("payload").getString("retry_of"))
+            assertTrue(submitted.getJSONObject("payload").getBoolean("skip_content_verification"))
             assertEquals(original.getJSONObject("payload").getJSONObject("request").toString(),
                 submitted.getJSONObject("payload").getJSONObject("request").toString())
             assertEquals("android:$key",submitted.getString("dedupe_key"))
@@ -432,10 +521,28 @@ class SynthesisRelayInstrumentedTest {
                 book.chapters.forEach { chapter ->
                     val file=File(app.filesDir,"online-chapters/${syncSha256("${book.id}:${chapter.id}")}.txt")
                     file.parentFile!!.mkdirs();file.writeText(chapter.body)
-                    db.saveChapterCache(book.id,chapter.id,book.activeRevision!!,file.name,file.length(),syncSha256(chapter.body),null)
+                    db.saveChapterCache(book.id,chapter.id,book.activeRevision!!,file.name,file.length(),syncSha256(chapter.body),null,sourceKey="suduguu")
                 }
             }
             val key=repository.prepare(server.config(),book,listOf(0),"clone-linchuan-zonos3-v1","林川")
+            val cached = BookDatabase(app).use {
+                it.latestChapterCache(book.id, book.chapters[0].id, "suduguu")
+            }
+            assertNotNull("测试章节缓存记录必须存在", cached)
+            val cachedFile = File(app.filesDir, "online-chapters/${cached!!.path}")
+            assertTrue("测试章节缓存文件必须存在", cachedFile.isFile)
+            assertEquals(cached.bytes, cachedFile.length())
+            assertEquals(cached.sha256, syncSha256(cachedFile.readText()))
+            val stored = BookDatabase(app).use { it.load(book.id).single() }
+            assertEquals(book.id, stored.id)
+            assertEquals(book.chapters[0].id, stored.chapters[0].id)
+            assertEquals("suduguu", stored.remoteSource)
+            assertEquals("suduguu", stored.catalogSourceKey)
+            assertNull(stored.chapters[0].bodySha256)
+            val cachedBody = OnlineChapterStore(app).cached(stored, 0)
+            assertNotNull("缓存读取失败：source=${stored.catalogSourceKey}, chapter=${stored.chapters[0].id}, revision=${stored.activeRevision}", cachedBody)
+            val hydrated = kotlinx.coroutines.runBlocking { OnlineChapterStore(app).load(stored, 0) }
+            assertTrue(hydrated.chapters[0].body.isNotBlank())
             val manager=androidx.work.WorkManager.getInstance(app)
             try {
                 SynthesisDownloads.enqueue(app,key)

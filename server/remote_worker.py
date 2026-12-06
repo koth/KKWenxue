@@ -9,6 +9,7 @@ only happen in a separate transfer loop after a client explicitly requests one.
 from __future__ import annotations
 
 from contextlib import closing
+from copy import deepcopy
 import hashlib
 import http.client
 import json
@@ -31,6 +32,8 @@ from .catalog import DomainError
 from .config import OMNIVOICE_ENGINE, OMNIVOICE_REVISION, Settings
 from .db import connect, initialize
 from .jobs import TERMINAL, detail, submit, action
+from .omnivoice_runtime import OMNIVOICE_SPEECH_PLAN
+from .presets import snapshot
 from .relay_results import ResultStore, ResultServer
 
 log = logging.getLogger("shanye.remote_worker")
@@ -285,6 +288,20 @@ class RemoteWorker:
         if payload.get("job_kind", "synthesis") != "synthesis":
             raise DomainError("relay 的 tts 任务只接受完整章节合成")
         request = JobRequest.model_validate(payload.get("request", payload)).model_dump()
+        skip_verification = payload.get("skip_content_verification") is True
+
+        def with_manual_override(config):
+            if not skip_verification:
+                return config
+            config = deepcopy(config)
+            config["generation"]["verification_override"] = "manual-retry"
+            return config
+
+        def current_config(db):
+            return with_manual_override(snapshot(
+                db, self.settings, request["voice_preset_version_id"], request.get("export"), request.get("engine")
+            ))
+
         key = f"relay:{task['id']}"
         local_id = self.local_job(key)
         if not local_id:
@@ -307,7 +324,7 @@ class RemoteWorker:
                     if not request.get("inline_chapters"):
                         raise DomainError("找不到原合成任务，请重新派发所需章节", 404)
                     with closing(connect(self.settings)) as db:
-                        local_id = submit(db, self.settings, request, key, "synthesis")
+                        local_id = submit(db, self.settings, request, key, "synthesis", frozen=current_config(db))
                 else:
                     with closing(connect(self.settings)) as db:
                         # Follow automatic/local retries so a repeated manual retry reuses the latest work.
@@ -319,12 +336,19 @@ class RemoteWorker:
                         if parent["state"] in {"failed", "partial_failed"}:
                             generation = parent["config"]["generation"]
                             if (generation.get("engine") == OMNIVOICE_ENGINE and
-                                    generation.get("inference_revision") != OMNIVOICE_REVISION):
+                                    (generation.get("inference_revision") != OMNIVOICE_REVISION or
+                                     generation.get("speech_plan") != OMNIVOICE_SPEECH_PLAN)):
                                 # Do not feed an obsolete frozen OmniVoice snapshot to
                                 # the new runtime. Re-snapshot the identical request so
                                 # text, voice and export options stay unchanged.
                                 log.info("Refreshing old OmniVoice retry %s to %s", parent_id, OMNIVOICE_REVISION)
-                                local_id = submit(db, self.settings, request, key, "synthesis")
+                                local_id = submit(db, self.settings, request, key, "synthesis", frozen=current_config(db))
+                            elif skip_verification:
+                                local_id = submit(
+                                    db, self.settings, request, key, parent["kind"],
+                                    db.execute("SELECT * FROM jobs WHERE id=?", (parent_id,)).fetchone(),
+                                    with_manual_override(parent["config"]),
+                                )
                             else:
                                 local_id = action(db, self.settings, parent_id, "retry-failed", key)
                         elif parent["state"] != "cancelled":

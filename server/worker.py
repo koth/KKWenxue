@@ -21,7 +21,7 @@ from tts.common import (
     NON_SPOKEN_REASON,
     CLOSERS,
 )
-from tts.audio import write_flac
+from tts.audio import quiet_edge, write_flac
 from .artifacts import export_chapter, build_bundle, expire_bundles
 from .catalog import DomainError
 from .config import ENGINE, OMNIVOICE_ENGINE, Settings
@@ -47,13 +47,61 @@ def recovery_split_position(text):
         raise ValueError("Segment too short to split safely")
     boundaries = set()
     for i, char in enumerate(text):
-        if char in "，,；;：:。！？!?…\n" or char.isspace():
+        if char in "，,；;：:。！？!?…":
             end = i + 1
             while end < len(text) and (text[end] in CLOSERS or text[end] in "。！？!?…"):
                 end += 1
             boundaries.add(end)
-    candidates = [i for i in safe if i in boundaries] or safe
+    candidates = [i for i in safe if i in boundaries]
+    if not candidates:
+        raise ValueError("没有位于标点处的安全切分边界")
     return min(candidates, key=lambda i: (abs(counts[i] * 2 - counts[-1]), abs(i * 2 - len(text))))
+
+
+def split_join_pause_ms(text):
+    """Return the pause owed by the punctuation at a recovered split."""
+    tail = text.rstrip()
+    while tail and tail[-1] in CLOSERS:
+        tail = tail[:-1]
+    if not tail:
+        return 0
+    return {
+        "，": 250, ",": 250,
+        "；": 400, ";": 400,
+        "：": 300, ":": 300,
+        "。": 500, "！": 500, "!": 500,
+        "？": 500, "?": 500, "…": 500,
+    }.get(tail[-1], 0)
+
+
+def join_recovered_parts(arrays, children, rate=24000):
+    """Join recovery children only at punctuation, with a soft boundary."""
+    import numpy as np
+
+    if not arrays:
+        return np.empty(0, dtype=np.float32), []
+    joined = np.asarray(arrays[0], dtype=np.float32).copy()
+    joins = []
+    for index in range(1, len(arrays)):
+        current = np.asarray(arrays[index], dtype=np.float32).copy()
+        fade = min(240, len(joined) // 2, len(current) // 2)
+        if fade:
+            joined[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+            current[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
+        target_ms = split_join_pause_ms(children[index - 1]["original_text"])
+        existing = quiet_edge(joined, rate, tail=True) if target_ms else 0
+        insert = max(0, round(target_ms * rate / 1000) - existing)
+        if insert:
+            joined = np.concatenate((joined, np.zeros(insert, dtype=np.float32)))
+        joined = np.concatenate((joined, current))
+        joins.append({
+            "after_child": index - 1,
+            "reason": children[index - 1]["original_text"].rstrip()[-1:],
+            "target_ms": target_ms,
+            "existing_ms": round(existing * 1000 / rate),
+            "inserted_ms": round(insert * 1000 / rate),
+        })
+    return joined, joins
 
 
 class CudaEngine:
@@ -447,9 +495,10 @@ class Worker:
             )
         if not arrays:
             raise ValueError("No useful bounded split")
-        samples = np.concatenate(arrays)
+        samples, joins = join_recovered_parts(arrays, children)
         return self.store_audio(
-            db, job, part, samples, 0, {"derived_from": ids, "children": children}
+            db, job, part, samples, 0,
+            {"derived_from": ids, "children": children, "joins": joins},
         )
 
     def gpu_unit(self, db, job):

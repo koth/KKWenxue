@@ -38,10 +38,12 @@ private data class SynthesisVoice(val id: String, val name: String, val custom: 
 private data class SynthesisEngine(val id: String, val name: String)
 
 private val NarratorVoices = listOf(
+    SynthesisVoice(SynthesisPayload.XINPAI_VOICE_ID, "新派说书人 · 服务器预置", custom = true),
     SynthesisVoice("clone-linchuan-zonos3-v1", "林川 · 克隆音色", custom = true),
     SynthesisVoice("clone-shuoshuxiansheng-zonos3-v2", "说书先生 · 服务器预置", custom = true),
     SynthesisVoice("clone-nianqingshuoshuren-zonos3-v2", "青年说书人 · 服务器预置", custom = true),
-    SynthesisVoice("clone-liluoshuoshuren-zonos3-v1", "利落说书人 · 服务器预置", custom = true)
+    SynthesisVoice("clone-liluoshuoshuren-zonos3-v1", "利落说书人 · 服务器预置", custom = true),
+    SynthesisVoice(SynthesisPayload.GANLIAN_VOICE_ID, "干练说书人 · 服务器预置", custom = true)
 )
 
 // Keep the relay request's stable preset ID internal to the selection label.
@@ -90,8 +92,9 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
     var matchedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
     var selectedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
     var parsedExpression by remember(selectedBookId) { mutableStateOf("") }
-    var voiceId by rememberSaveable { mutableStateOf("clone-liluoshuoshuren-zonos3-v1") }
+    var selectedVoiceId by rememberSaveable { mutableStateOf<String?>(null) }
     var engineId by rememberSaveable { mutableStateOf(SynthesisPayload.DEFAULT_ENGINE) }
+    val voiceId = selectedVoiceId ?: SynthesisPayload.defaultVoice(engineId)
     var exportSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
     var bookMenu by remember { mutableStateOf(false) }
     var voiceMenu by remember { mutableStateOf(false) }
@@ -138,13 +141,12 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
         }
     }
     LaunchedEffect(Unit) {
-        if (voiceId == "clone-shuoshuren-zonos3-v1" ||
-            voiceId == "clone-shuoshuxiansheng-zonos3-v1" ||
-            voiceId == "clone-nianqingshuoshuren-zonos3-v1" ||
-            voiceId == "clone-nianqingshuoshuren2-zonos3-v1" ||
-            voiceId == "clone-shuoshuxiansheng-zonos3-v2" ||
-            SynthesisVoices.none { it.id == voiceId }) {
-            voiceId = "clone-liluoshuoshuren-zonos3-v1"
+        selectedVoiceId = when (val restored = selectedVoiceId) {
+            "clone-shuoshuren-zonos3-v1", "clone-shuoshuxiansheng-zonos3-v1" ->
+                "clone-shuoshuxiansheng-zonos3-v2"
+            "clone-nianqingshuoshuren-zonos3-v1", "clone-nianqingshuoshuren2-zonos3-v1" ->
+                "clone-nianqingshuoshuren-zonos3-v2"
+            else -> restored?.takeIf { id -> SynthesisVoices.any { it.id == id } }
         }
         try { connection = withContext(Dispatchers.IO) { repository.settings.load() } }
         catch (_: Exception) { networkError = "服务器设置无法读取，请重新填写接入凭据" }
@@ -278,7 +280,10 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                             }
                             DropdownMenu(expanded=engineMenu, onDismissRequest={engineMenu=false}) {
                                 SynthesisEngines.forEach { engine ->
-                                    DropdownMenuItem(text={Text(engine.name)}, onClick={engineId=engine.id; engineMenu=false})
+                                    DropdownMenuItem(text = { Text(engine.name) }, onClick = {
+                                        engineId = engine.id
+                                        engineMenu = false
+                                    })
                                 }
                             }
                         }
@@ -291,7 +296,7 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                             }
                             DropdownMenu(expanded=voiceMenu, onDismissRequest={voiceMenu=false}) {
                                 DropdownMenuItem(onClick={}, enabled=false, text={Text("服务器预置音色", color=WorkbenchMuted, fontSize=11.sp)})
-                                SynthesisVoices.forEach { voice -> DropdownMenuItem(text={Text(voice.name)}, onClick={voiceId=voice.id; voiceMenu=false}) }
+                                SynthesisVoices.forEach { voice -> DropdownMenuItem(text={Text(voice.name)}, onClick={selectedVoiceId=voice.id; voiceMenu=false}) }
                             }
                         }
                         Text("成品语速", Modifier.padding(top=16.dp), color=WorkbenchMuted, fontSize=12.sp)
@@ -315,20 +320,27 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                 runAction {
                                     val indices=selectedIndices
                                     val selected=SynthesisVoices.first { it.id == voiceId }
-                                    val key=withContext(Dispatchers.IO) {
-                                        repository.prepare(config, selectedBook, indices, selected.id, selected.name, exportSpeed, engineId).also {
-                                            SynthesisDownloads.enqueue(context,it,5)
-                                        }
+                                    val prepared = withContext(Dispatchers.IO) {
+                                        repository.prepareBatch(config, selectedBook, indices, selected.id, selected.name, exportSpeed, engineId)
                                     }
-                                    tab=1
+                                    // Only the first chapter is scheduled. Its terminal
+                                    // successor hand-off keeps the whole group ordered.
+                                    SynthesisDownloads.enqueue(context, prepared.keys.first(), 5)
+                                    tab = 1
                                     try {
-                                        if (withContext(Dispatchers.IO) { repository.contentPending(config.endpoint, key) }) {
-                                            notify("章节正文尚未缓存，已加入后台缓存；内容就绪后会自动派发")
-                                        } else try {
-                                            withContext(Dispatchers.IO) { repository.publish(config, key) }
-                                            notify("已派发 ${indices.size} 章，完成后将自动下载并导入")
+                                        val pendingCount = withContext(Dispatchers.IO) {
+                                            prepared.keys.count { repository.contentPending(config.endpoint, it) }
+                                        }
+                                        try {
+                                            withContext(Dispatchers.IO) { repository.publish(config, prepared.keys.first()) }
+                                            notify(if (indices.size > 1) {
+                                                "已建立 ${indices.size} 个逐章任务，将按顺序合成；单章失败不影响后续"
+                                            } else "已派发本章，完成后将自动下载并导入")
                                         } catch (pendingContent: ChapterContentUnavailable) {
                                             notify("章节正文尚未缓存，已加入后台缓存；内容就绪后会自动派发")
+                                        }
+                                        if (pendingCount > 0 && indices.size > 1) {
+                                            notify("$pendingCount 个章节正在缓存正文，队列会在内容就绪后继续")
                                         }
                                     } finally { loadSaved(config) }
                                 }
@@ -395,6 +407,16 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                     try { withContext(Dispatchers.IO) { repository.publish(config, item.key) } }
                                     finally { loadSaved(config) }
                                 }}}) {Text(if (item.contentPending) "立即重试" else "核对派发", color=WorkbenchAccent)}
+                                if (item.contentPending) TextButton(enabled=!busy, onClick={ connection?.let { config -> runAction {
+                                    try {
+                                        val removed = withContext(Dispatchers.IO) {
+                                            repository.discardPendingContent(config.endpoint, item.key).also {
+                                                if (it) SynthesisDownloads.resume(context)
+                                            }
+                                        }
+                                        check(removed) { "该任务已不在待派发队列，请刷新查看" }
+                                    } finally { loadSaved(config) }
+                                } } }) { Text("删除待派发", color=WorkbenchMuted) }
                             }
                         }
                         val bookTasks = visibleTasks.filter { it.task.bookId == localBook.id }
@@ -490,8 +512,8 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                     }
                                     try {withContext(Dispatchers.IO) {repository.publish(config,key)}}
                                     finally {loadSaved(config)}
-                                    notify("已重试失败片段，成功音频会复用；完成后自动导入")
-                                }}}) {Text("重试失败片段",color=WorkbenchAccent)}
+                                    notify("已重试失败片段，本次人工跳过内容校验；成功音频会复用，完成后自动导入")
+                                }}}) {Text("重试并跳过内容校验",color=WorkbenchAccent)}
                             }
                             if (task.state == "completed" && saved.importedAt == 0L && !expired && (delivery == null || delivery.state == "blocked")) {
                                 TextButton(enabled=!busy && hasLocalBook, onClick={connection?.let {config -> runAction {

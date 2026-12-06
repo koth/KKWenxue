@@ -1,10 +1,12 @@
 [Unit]
-Description=Shanye catalog sudugu520 deep sync timer (daily 04:40)
+Description=Shanye catalog sudugu520 deep sync timer (Wed/Sat at 04:39)
 
 [Timer]
-OnCalendar=*-*-* 04:40:00
-RandomizedDelaySec=300
-Persistent=true
+# Give deep sync the shared lock before the same-source hourly run.
+OnCalendar=Wed,Sat *-*-* 04:39:00
+AccuracySec=1s
+RandomizedDelaySec=30s
+Persistent=false
 
 [Install]
 WantedBy=timers.target

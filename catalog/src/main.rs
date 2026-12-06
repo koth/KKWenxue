@@ -895,6 +895,7 @@ async fn cmd_serve() -> Result<(), String> {
         relay_url: relay_url.trim_end_matches('/').to_owned(),
         relay_token,
         relay_client,
+        chapter_client: api::chapter_http_client().map_err(|e| e.to_string())?,
         source_url: std::env::var("SHANYE_CATALOG_SOURCE")
             .unwrap_or_else(|_| "https://www.suduguu.com".into()),
         chapter_cache: Arc::new(Mutex::new(api::ChapterCache::default())),

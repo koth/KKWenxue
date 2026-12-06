@@ -58,6 +58,7 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
     var loadingChapter by remember { mutableStateOf(false) }
     var chapterError by remember { mutableStateOf<String?>(null) }
     var chapterRetry by remember { mutableIntStateOf(0) }
+    var handledChapterRetry by remember { mutableIntStateOf(0) }
     var relocated by remember { mutableStateOf(false) }
     var pendingResume by remember { mutableStateOf(startPosition==null) }
     var pendingBookmark by remember { mutableStateOf<RevisionAnchor?>(null) }
@@ -181,17 +182,15 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
         cacheJobs=withContext(Dispatchers.IO){ChapterQueue(context).use{it.jobs(book.id)}}
     }
 
-    LaunchedEffect(book.id, chapter) {
-        chapterRetry = 0
-    }
-
     LaunchedEffect(book.id, chapter, chapterRetry) {
+        val force = chapterRetry != handledChapterRetry
+        handledChapterRetry = chapterRetry
         val selected = book.chapters.getOrNull(chapter)
         if (book.catalogBookId == null || selected == null || selected.body.isNotBlank()) {loadingChapter=false;chapterError=null;return@LaunchedEffect}
         loadingChapter = true
         chapterError = null
         try {
-            val loaded = OnlineChapterStore(context).load(book, chapter)
+            val (loaded, loadedIndex) = OnlineChapterStore(context).loadWithManifestRecovery(book, chapter, force = force)
             if(pendingResume) {
                 if(store.needsRelocation(loaded))needsAnchorRelocation=true
                 else jumpOffset=store.resumePosition(loaded).offset
@@ -202,46 +201,11 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                 if(position==null)needsAnchorRelocation=true else jumpOffset=position.offset
                 pendingBookmark=null
             }
-            book = loaded.withReaderBodyWindow(chapter)
+            book = loaded.withReaderBodyWindow(loadedIndex)
+            chapter = loadedIndex
+            onAudioImported()
         } catch (cancelled: CancellationException) { throw cancelled
         } catch (error: Exception) {
-            val message = error.message.orEmpty()
-            // A source refresh can replace source-site chapter IDs with the
-            // catalog's canonical IDs. Older books then get a 404 even
-            // though the titled chapter still exists in the current
-            // directory. Refresh once and remap by title before showing an
-            // error to the reader.
-            if (message.contains("章节目录已更新") ||
-                message.contains("章节目录版本已变化") ||
-                message.contains("章节不在当前目录中") ||
-                message.contains("章节不存在") ||
-                message.contains("章节身份不匹配") ||
-                message.contains("章节正文校验失败") ||
-                message.contains("章节大小校验失败") ||
-                message.contains("重新打开")) {
-                val oldTitle = book.chapters.getOrNull(chapter)?.title
-                val refreshed = runCatching {
-                    withContext(Dispatchers.IO) { OnlineChapterStore(context).refreshManifest(book) }
-                }.getOrNull()
-                if (refreshed != null) {
-                    book = refreshed
-                    chapter = refreshed.chapters.indexOfFirst { it.title == oldTitle }
-                        .takeIf { it >= 0 }
-                        ?: chapter.coerceIn(refreshed.chapters.indices)
-                    chapterError = null
-                    chapterRetry++
-                    return@LaunchedEffect
-                }
-            }
-            val retryable = !message.contains("章节不存在") &&
-                !message.contains("章节已移除") &&
-                !message.contains("章节身份无效") &&
-                !message.contains("在线书库")
-            if (retryable && chapterRetry < 3) {
-                delay(1_500L * (chapterRetry + 1))
-                chapterRetry++
-                return@LaunchedEffect
-            }
             chapterError = error.message ?: "章节加载失败"
         }
         loadingChapter = false
@@ -386,7 +350,7 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                     chapterError?.let {
                         TextButton(onClick={
                             chapterError = null
-                            chapterRetry = if (chapterRetry >= 3) 0 else chapterRetry + 1
+                            chapterRetry++
                         }) { Text("重试") }
                         TextButton(onClick={sheet="contents"}){Text("查看目录")}
                     }
@@ -601,26 +565,94 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                     }
                 }
                 "contents" -> {
-                    SheetTitle("目录", "${book.title} · ${book.chapters.size} 章",colors)
-                    if (book.catalogBookId != null) {
-                        Row(Modifier.fillMaxWidth().padding(start=24.dp, end=24.dp, bottom=8.dp), verticalAlignment=Alignment.CenterVertically) {
-                            Text("正文缓存", Modifier.weight(1f), fontSize=12.sp, color=colors.muted)
-                            TextButton(onClick={ cacheRangeDialog=true }) { Text("缓存范围", color=Accent) }
-                            TextButton(onClick={
+                    Row(Modifier.fillMaxWidth().padding(horizontal=20.dp, vertical=8.dp), verticalAlignment=Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("目录", fontSize=23.sp, fontWeight=FontWeight.SemiBold, color=colors.ink)
+                            Text("${book.title} · ${book.chapters.size} 章", fontSize=13.sp, color=colors.muted, maxLines=1, overflow=TextOverflow.Ellipsis)
+                        }
+                        if (book.catalogBookId != null) OutlinedButton(onClick={sheet="downloads"}) {
+                            Text("下载管理", color=colors.ink)
+                        }
+                    }
+                    HorizontalDivider(color=colors.muted.copy(alpha=.24f))
+                    LazyColumn(state=contentsState, modifier=Modifier.fillMaxWidth().heightIn(max=540.dp),
+                        contentPadding=PaddingValues(bottom=12.dp)) {
+                        itemsIndexed(book.chapters, key={ _, item -> item.id }) { index,item ->
+                            val current = index == chapter
+                            Row(Modifier.fillMaxWidth().background(if(current) colors.ink.copy(alpha=.07f) else Color.Transparent),
+                                verticalAlignment=Alignment.CenterVertically) {
+                                Row(Modifier.weight(1f).clickable { jump(index) }.heightIn(min=52.dp).padding(start=20.dp, end=8.dp, top=8.dp, bottom=8.dp),
+                                    verticalAlignment=Alignment.CenterVertically) {
+                                    Text((index+1).toString(), Modifier.width(38.dp), fontSize=12.sp, color=colors.muted)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(item.title, fontSize=15.sp, fontWeight=if(current) FontWeight.SemiBold else FontWeight.Normal,
+                                            color=colors.ink, maxLines=2, overflow=TextOverflow.Ellipsis)
+                                        if(current || item.id in availableChapters) Text(
+                                            listOfNotNull("正在阅读".takeIf { current }, "可听".takeIf { item.id in availableChapters }).joinToString(" · "),
+                                            fontSize=11.sp, color=colors.muted)
+                                    }
+                                }
+                                if (book.catalogBookId != null && item.body.isBlank()) {
+                                    IconButton(onClick={
+                                        scope.launch(Dispatchers.IO){OnlineChapterPrefetchWorker.enqueueRange(context, book, listOf(index), "range")}
+                                        toast="已加入第 ${index+1} 章后台缓存"
+                                    }, modifier=Modifier.padding(end=8.dp).semantics { contentDescription="缓存第 ${index+1} 章" }) {
+                                        Glyph("download", colors.muted, size=17.dp)
+                                    }
+                                }
+                            }
+                            HorizontalDivider(Modifier.padding(start=58.dp, end=20.dp), color=colors.muted.copy(alpha=.16f))
+                        }
+                    }
+                }
+                "downloads" -> {
+                    Row(Modifier.fillMaxWidth().padding(horizontal=20.dp), verticalAlignment=Alignment.CenterVertically) {
+                        Text("下载管理", Modifier.weight(1f), fontSize=23.sp, fontWeight=FontWeight.SemiBold, color=colors.ink)
+                        TextButton(onClick={sheet="contents"}) { Text("返回目录", color=colors.ink) }
+                    }
+                    Column(Modifier.fillMaxWidth().heightIn(max=500.dp).verticalScroll(rememberScrollState()).padding(bottom=16.dp)) {
+                        val downloads = cacheJobs.filter { it.scope != "adjacent" }
+                        Row(Modifier.fillMaxWidth().padding(horizontal=20.dp), horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick={ cacheRangeDialog=true }, modifier=Modifier.weight(1f)) {
+                                Text("缓存范围", color=colors.ink)
+                            }
+                            OutlinedButton(onClick={
                                 scope.launch(Dispatchers.IO){ OnlineChapterPrefetchWorker.enqueueRange(context, book, book.chapters.indices.toList(), "full") }
                                 toast="已加入后台缓存全书，不影响当前阅读"
-                            }) { Text("缓存全书", color=Accent) }
-                            TextButton(onClick={
-                                scope.launch(Dispatchers.IO){OnlineChapterPrefetchWorker.cancel(context, book)}
-                                toast="已暂停后台缓存"
-                            }) { Text("暂停", color=colors.muted) }
+                            }, modifier=Modifier.weight(1f)) { Text("缓存全书", color=colors.ink) }
                         }
-                        cacheJobs.filter { it.scope != "adjacent" }.forEach { job ->
-                            Column(Modifier.fillMaxWidth().padding(horizontal=24.dp)) {
-                                Text("${if(job.scope=="full") "全书缓存" else "范围缓存"} · ${job.completed}/${job.total} 章${if(job.state=="paused") " · 已暂停" else ""}", fontSize=12.sp,color=colors.muted)
-                                if(job.total>0)LinearProgressIndicator(progress={job.completed.toFloat()/job.total},modifier=Modifier.fillMaxWidth().padding(top=6.dp),color=Accent,trackColor=Rule)
-                                if(job.failed.isNotEmpty())TextButton(onClick={failedCacheJob=job.id}){Text("查看 ${job.failed.size} 个失败章节",color=Accent)}
-                                if(job.state=="paused" || job.failed.isNotEmpty()) TextButton(onClick={scope.launch(Dispatchers.IO){OnlineChapterPrefetchWorker.resume(context,book)}}){Text(if(job.failed.isNotEmpty())"重试失败章节" else "继续缓存")}
+                        Row(Modifier.fillMaxWidth().padding(horizontal=20.dp), verticalAlignment=Alignment.CenterVertically) {
+                            Text("缓存任务", Modifier.weight(1f), fontSize=13.sp, fontWeight=FontWeight.Medium, color=colors.ink)
+                            if (downloads.any { it.state == "running" }) TextButton(onClick={
+                                scope.launch(Dispatchers.IO){ OnlineChapterPrefetchWorker.cancel(context, book) }
+                            }) { Text("暂停缓存", color=colors.ink) }
+                            else if (downloads.any { it.state == "paused" }) TextButton(onClick={
+                                scope.launch(Dispatchers.IO){ OnlineChapterPrefetchWorker.resume(context, book) }
+                            }) { Text("继续缓存", color=colors.ink) }
+                        }
+                        if (downloads.isEmpty()) Text("暂无缓存任务", Modifier.padding(horizontal=24.dp, vertical=12.dp), fontSize=13.sp, color=colors.muted)
+                        downloads.forEach { job ->
+                            Column(Modifier.fillMaxWidth().padding(horizontal=20.dp, vertical=5.dp)
+                                .clip(RoundedCornerShape(12.dp)).background(colors.ink.copy(alpha=.06f)).padding(12.dp)) {
+                                val status = when (job.state) {
+                                    "completed" -> "已完成"
+                                    "partial" -> "部分失败"
+                                    "paused" -> "已暂停"
+                                    else -> "缓存中"
+                                }
+                                Row(verticalAlignment=Alignment.CenterVertically) {
+                                    Text(if (job.scope == "full") "全书缓存" else "范围缓存", Modifier.weight(1f),
+                                        fontSize=14.sp, fontWeight=FontWeight.Medium, color=colors.ink)
+                                    Text(status, fontSize=12.sp, color=colors.ink)
+                                }
+                                Text("${job.completed} / ${job.total} 章", Modifier.padding(top=4.dp), fontSize=12.sp, color=colors.muted)
+                                if (job.total > 0 && job.state != "completed") LinearProgressIndicator(
+                                    progress={ (job.completed.toFloat()/job.total).coerceIn(0f, 1f) },
+                                    modifier=Modifier.fillMaxWidth().padding(top=8.dp),
+                                    color=colors.ink, trackColor=colors.muted.copy(alpha=.22f))
+                                if (job.failed.isNotEmpty()) TextButton(onClick={failedCacheJob=job.id}) {
+                                    Text("查看 ${job.failed.size} 个失败章节", color=colors.ink)
+                                }
                             }
                         }
                         Row(Modifier.fillMaxWidth().padding(horizontal=20.dp)) {
@@ -634,22 +666,6 @@ fun ReaderScreen(initialBook:Book,store:ReaderStore,audioLibrary:AudioLibrary,au
                             if(total>0)LinearProgressIndicator(progress={task.progress.getLong("received",0L).toFloat()/total},modifier=Modifier.fillMaxWidth().padding(horizontal=24.dp,vertical=6.dp),color=Accent,trackColor=Rule)
                         }
 
-                    }
-                    LazyColumn(state=contentsState,modifier=Modifier.heightIn(max=410.dp).padding(bottom=24.dp)) {
-                        itemsIndexed(book.chapters) { index,item ->
-                            Row(Modifier.fillMaxWidth().clickable { jump(index) }.padding(horizontal=28.dp,vertical=22.dp),verticalAlignment=Alignment.CenterVertically) {
-                                Text("%02d".format(index+1),fontSize=11.sp,color=if(index==chapter) Accent else colors.muted)
-                                Text(item.title,Modifier.padding(start=20.dp).weight(1f),fontFamily=Serif,fontSize=17.sp,color=if(index==chapter) Accent else colors.ink)
-                                if (book.catalogBookId != null && item.body.isBlank()) {
-                                    TextButton(onClick={
-                                        scope.launch(Dispatchers.IO){ OnlineChapterPrefetchWorker.enqueueRange(context, book, listOf(index), "range") }
-                                        toast="已加入第 ${index + 1} 章后台缓存"
-                                    }) { Text("缓存",fontSize=11.sp,color=Accent) }
-                                }
-                                if(item.id in availableChapters) Text("可听",Modifier.padding(start=8.dp),fontSize=10.sp,color=Accent)
-                                if(index==chapter) Glyph("book",Accent,size=18.dp)
-                            }
-                        }
                     }
                 }
                 "bookmarks" -> {

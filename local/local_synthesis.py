@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
+import platform
 
 import numpy as np
 
@@ -33,6 +34,21 @@ from tts.common import digest, file_digest, has_spoken_content
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_ENGINE = "zonos3-mini-ggml-cpu-offline-server-v2"
 OMNIVOICE_ENGINE = "omnivoice-0.2.1-offline"
+LIBRA_ENGINE = "libra-tts-0.1.1-offline"
+LIBRA_STYLES = {
+    "warm",
+    "cheerful",
+    "excited",
+    "sad",
+    "frightened",
+    "calm",
+    "serious",
+    "wry",
+    "tender",
+    "whispering",
+    "dramatic",
+    "documentary",
+}
 
 
 class LocalSynthesisUnavailable(RuntimeError):
@@ -67,6 +83,10 @@ class LocalSynthesisEngine:
         self.server_stderr = deque(maxlen=80)
         self.omnivoice_python = self._find_omnivoice_python()
         self.omnivoice_model = self._find_omnivoice_model()
+        self.libra_python = self._find_libra_python()
+        self.libra_model = self._find_libra_model()
+        self.libra_backend = os.environ.get("SHANYE_LIBRA_TTS_BACKEND", "auto").strip() or "auto"
+        self.libra_package_ready = self._python_has_libra(self.libra_python)
 
     @staticmethod
     def _first_file(candidates):
@@ -155,6 +175,45 @@ class LocalSynthesisEngine:
             candidates.append(Path(sys.executable))
         return self._first_file(candidates)
 
+    def _find_libra_python(self):
+        configured = os.environ.get("SHANYE_LIBRA_TTS_PYTHON")
+        candidates = [Path(configured).expanduser()] if configured else []
+        candidates.extend(
+            ROOT / relative
+            for relative in (
+                "tts/.venv/Scripts/python.exe",
+                "tts/.venv/bin/python",
+                ".venv-libra/Scripts/python.exe",
+                ".venv-libra/bin/python",
+                ".venv-omnivoice/Scripts/python.exe",
+                ".venv-omnivoice/bin/python",
+            )
+        )
+        if os.environ.get("SHANYE_LIBRA_TTS_USE_MAIN_PYTHON") == "1":
+            candidates.append(Path(sys.executable))
+        files = [candidate for candidate in candidates if candidate.is_file()]
+        for candidate in files:
+            if self._python_has_libra(candidate):
+                return candidate
+        return files[0] if files else None
+
+    @staticmethod
+    def _python_has_libra(python):
+        if not python:
+            return False
+        try:
+            completed = subprocess.run(
+                [str(python), "-c", "import importlib.util; raise SystemExit(0 if importlib.util.find_spec('libra_tts') else 1)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return completed.returncode == 0
+
     @staticmethod
     def _omnivoice_model_ready(path):
         return bool(
@@ -190,9 +249,41 @@ class LocalSynthesisEngine:
                 return candidate.resolve()
         return candidates[0].resolve() if candidates else None
 
+    @staticmethod
+    def _libra_model_ready(path):
+        if not path or not (path / "config.json").is_file():
+            return False
+        return (
+            (path / "model.safetensors").is_file()
+            and (path / "codec.safetensors").is_file()
+        ) or (path / "onnx").is_dir()
+
+    def _find_libra_model(self):
+        configured = os.environ.get("SHANYE_LIBRA_TTS_MODEL_DIR")
+        candidates = [Path(configured).expanduser()] if configured else []
+        candidates.extend(
+            ROOT / relative
+            for relative in (
+                "tmp/libra-tts",
+                ".workbench/models/Libra-TTS",
+                ".workbench/models/libra-tts",
+            )
+        )
+        cache_root = Path(
+            os.environ.get("HF_HUB_CACHE")
+            or (Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser() / "hub")
+        ).expanduser()
+        snapshots = cache_root / "models--Ekam--Libra-TTS" / "snapshots"
+        if snapshots.is_dir():
+            candidates.extend(sorted(snapshots.iterdir(), reverse=True))
+        for candidate in candidates:
+            if self._libra_model_ready(candidate):
+                return candidate.resolve()
+        return candidates[0].resolve() if candidates else None
+
     @property
     def ready(self):
-        return self.zonos_ready or self.omnivoice_ready
+        return self.zonos_ready or self.omnivoice_ready or self.libra_ready
 
     @property
     def zonos_ready(self):
@@ -212,15 +303,27 @@ class LocalSynthesisEngine:
         )
 
     @property
+    def libra_ready(self):
+        return bool(
+            self.libra_package_ready
+            and self.libra_python
+            and self._libra_model_ready(self.libra_model)
+        )
+
+    @property
     def default_engine(self):
         requested = os.environ.get("SHANYE_LOCAL_TTS_ENGINE", "").strip().lower()
         if requested in {"omnivoice", OMNIVOICE_ENGINE} and self.omnivoice_ready:
             return OMNIVOICE_ENGINE
         if requested in {"zonos", LOCAL_ENGINE} and self.zonos_ready:
             return LOCAL_ENGINE
+        if requested in {"libra", LIBRA_ENGINE} and self.libra_ready:
+            return LIBRA_ENGINE
         if self.zonos_ready:
             return LOCAL_ENGINE
-        return OMNIVOICE_ENGINE
+        if self.omnivoice_ready:
+            return OMNIVOICE_ENGINE
+        return LIBRA_ENGINE
 
     @property
     def status(self):
@@ -237,9 +340,19 @@ class LocalSynthesisEngine:
                 "id": OMNIVOICE_ENGINE,
                 "label": "OmniVoice",
                 "available": self.omnivoice_ready,
-                "device": os.environ.get("SHANYE_OMNIVOICE_DEVICE", "cuda:0"),
+                "device": os.environ.get("SHANYE_OMNIVOICE_DEVICE") or "auto",
                 "python": str(self.omnivoice_python) if self.omnivoice_python else "",
                 "model_dir": str(self.omnivoice_model) if self.omnivoice_model else "",
+            },
+            LIBRA_ENGINE: {
+                "id": LIBRA_ENGINE,
+                "label": "Libra-TTS",
+                "available": self.libra_ready,
+                "device": self._libra_device(),
+                "backend": self.libra_backend,
+                "python": str(self.libra_python) if self.libra_python else "",
+                "model_dir": str(self.libra_model) if self.libra_model else "",
+                "voices": ["nina", "sofia", "aliya", "maya", "omar", "jon", "bob", "sam"],
             },
         }
         if self.ready:
@@ -268,6 +381,13 @@ class LocalSynthesisEngine:
             omni_missing.append("OmniVoice Python 环境")
         if not self._omnivoice_model_ready(self.omnivoice_model):
             omni_missing.append("OmniVoice 模型")
+        libra_missing = []
+        if not self.libra_python:
+            libra_missing.append("Libra-TTS Python 环境")
+        elif not self.libra_package_ready:
+            libra_missing.append("libra-tts 包")
+        if not self._libra_model_ready(self.libra_model):
+            libra_missing.append("Libra-TTS 模型")
         return {
             "available": False,
             "engine": self.default_engine,
@@ -275,8 +395,15 @@ class LocalSynthesisEngine:
             "binary": str(self.server_binary) if self.server_binary else "",
             "cli_binary": str(self.binary) if self.binary else "",
             "model_dir": str(self.model_dir) if self.model_dir else "",
-            "message": "本地试听不可用，缺少 " + "、".join(missing + omni_missing),
+            "message": "本地试听不可用，缺少 " + "、".join(missing + omni_missing + libra_missing),
         }
+
+    def _libra_device(self):
+        if self.libra_backend != "auto":
+            return self.libra_backend.upper()
+        if platform.system() == "Darwin" and platform.machine() == "arm64":
+            return "MLX"
+        return "CUDA/ONNX"
 
     def _environment(self):
         environment = os.environ.copy()
@@ -499,7 +626,7 @@ class LocalSynthesisEngine:
             "--output",
             str(temporary),
             "--device",
-            os.environ.get("SHANYE_OMNIVOICE_DEVICE", "cuda:0"),
+            os.environ.get("SHANYE_OMNIVOICE_DEVICE") or "auto",
             "--steps",
             os.environ.get("SHANYE_OMNIVOICE_STEPS", "32"),
             "--speed",
@@ -544,12 +671,83 @@ class LocalSynthesisEngine:
         finally:
             temporary.unlink(missing_ok=True)
 
+    def _generate_libra_wav(self, text, entry, export, seed):
+        if not self.libra_ready:
+            self._unavailable(LIBRA_ENGINE)
+        temporary = self.output / f".libra-{uuid.uuid4().hex}.wav"
+        speed = float((export or {}).get("speed", 1.0) or 1.0)
+        pace = "fast" if speed >= 1.15 else "slow" if speed <= 0.9 else ""
+        style = str(entry.get("instruct") or "").strip().lower()
+        command = [
+            str(self.libra_python),
+            str(ROOT / "local" / "libra_infer.py"),
+            "--model",
+            str(self.libra_model),
+            "--backend",
+            self.libra_backend,
+            "--text",
+            text,
+            "--voice",
+            str(entry.get("libra_voice") or "bob"),
+            "--output",
+            str(temporary),
+            "--seed",
+            str(seed),
+        ]
+        if style in LIBRA_STYLES:
+            command.extend(("--style", style))
+        if pace:
+            command.extend(("--pace", pace))
+        environment = os.environ.copy()
+        environment.update(
+            {
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+                "HF_DATASETS_OFFLINE": "1",
+                "TOKENIZERS_PARALLELISM": "false",
+                "PYTHONUNBUFFERED": "1",
+            }
+        )
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=environment,
+                timeout=int(os.environ.get("SHANYE_LIBRA_TTS_TIMEOUT", "900")),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("Libra-TTS 本地试听超时；可缩短试听文本或降低本机负载") from exc
+        finally:
+            if not temporary.is_file():
+                temporary.unlink(missing_ok=True)
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()[-2400:]
+            raise RuntimeError(f"Libra-TTS 本地试听失败：{detail or '未知错误'}")
+        try:
+            return temporary.read_bytes()
+        except OSError as exc:
+            raise RuntimeError("Libra-TTS 未生成有效 WAV") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def _unavailable(self, engine=None):
         engine = engine or self.default_engine
         status = self.status
         if engine == OMNIVOICE_ENGINE:
             raise LocalSynthesisUnavailable(
                 "OmniVoice 离线试听不可用：请准备独立 Python 环境和本地模型；"
+                "工作台离线时不会自动下载依赖或模型。"
+            )
+        if engine == LIBRA_ENGINE:
+            raise LocalSynthesisUnavailable(
+                "Libra-TTS 离线试听不可用：请准备 libra-tts Python 包和本地模型；"
                 "工作台离线时不会自动下载依赖或模型。"
             )
         raise LocalSynthesisUnavailable(
@@ -637,14 +835,17 @@ class LocalSynthesisEngine:
         if not isinstance(payload, dict):
             raise ValueError("试听参数无效")
         requested_engine = str(payload.get("local_engine") or self.default_engine).lower()
-        engine = (
-            OMNIVOICE_ENGINE
-            if requested_engine in {"omnivoice", OMNIVOICE_ENGINE}
-            else LOCAL_ENGINE
-        )
+        if requested_engine in {"omnivoice", OMNIVOICE_ENGINE}:
+            engine = OMNIVOICE_ENGINE
+        elif requested_engine in {"libra", LIBRA_ENGINE}:
+            engine = LIBRA_ENGINE
+        else:
+            engine = LOCAL_ENGINE
         if engine == OMNIVOICE_ENGINE and not self.omnivoice_ready:
             self._unavailable(engine)
         if engine == LOCAL_ENGINE and not self.zonos_ready:
+            self._unavailable(engine)
+        if engine == LIBRA_ENGINE and not self.libra_ready:
             self._unavailable(engine)
         chapter_ids = payload.get("chapter_ids") or []
         if len(chapter_ids) != 1:
@@ -652,11 +853,13 @@ class LocalSynthesisEngine:
         voice_id = payload.get("voice_preset_version_id", "")
         entry = voice_catalog.entry(voice_id)
         if entry is None:
-            raise ValueError("服务器离线时只能试听 sounds/ 下的本地音色")
+            raise ValueError("服务器离线时只能试听本地音色或 Libra-TTS 内置音色")
         if engine == OMNIVOICE_ENGINE and not entry.get("omnivoice_ready"):
             raise ValueError(f"本地音色「{entry['name']}」缺少 OmniVoice 所需的参考逐字稿")
         if engine == LOCAL_ENGINE and not entry["ready"]:
             raise ValueError(f"本地音色「{entry['name']}」{entry['ready_reason']}")
+        if engine == LIBRA_ENGINE and not entry.get("libra_ready"):
+            raise ValueError(f"本地音色「{entry['name']}」不是 Libra-TTS 内置音色")
         with self.lock:
             for existing in self.jobs.values():
                 if existing.get("_idempotency_key") == key:
@@ -728,6 +931,13 @@ class LocalSynthesisEngine:
                     text,
                     entry,
                     job["request"].get("export") or {},
+                )
+            elif job["_engine"] == LIBRA_ENGINE:
+                generated = self._generate_libra_wav(
+                    text,
+                    entry,
+                    job["request"].get("export") or {},
+                    int(digest(job_id)[:8], 16),
                 )
             else:
                 generated = self._generate_wav(

@@ -21,7 +21,7 @@ from .db import initialize, connect, transaction
 from .jobs import submit, detail, action, cached_audio, verified_file
 from .presets import capabilities, create_preset, snapshot
 from .narration import chapter_parts
-from .voices import BUILTIN_PRESET_IDS, DEFAULT_PRESET_ID, NARRATOR_INSTRUCTION, display_instruction
+from .voices import BUILTIN_PRESET_IDS, NARRATOR_INSTRUCTION, default_preset_for, display_instruction
 from tts.common import digest, has_spoken_content
 from .db import encoded
 from tts.audio import atomic_bytes, media_duration
@@ -43,7 +43,7 @@ class Selection(StrictModel):
 class JobRequest(StrictModel):
     book_id: str
     chapter_ids: list[str] = Field(min_length=1, max_length=2000)
-    voice_preset_version_id: str = DEFAULT_PRESET_ID
+    voice_preset_version_id: str = ""
     engine: Literal["zonos3-mini-ggml-cuda", "omnivoice-0.2.1-cuda"] | None = None
     export: dict[str, Any] | None = None
     mode: Literal["reuse", "new-version"] = "reuse"
@@ -356,7 +356,8 @@ def create_app(settings: Settings):
                     body.model_copy(update={"inline_chapters": None}), transient
                 )
         selected = resolve(db, body.book_id, chapter_ids=body.chapter_ids)
-        config = snapshot(db, settings, body.voice_preset_version_id, body.export, body.engine)
+        preset_id = body.voice_preset_version_id or default_preset_for(body.engine or settings.active_engine)
+        config = snapshot(db, settings, preset_id, body.export, body.engine)
         variant = digest(encoded(config["generation"]))
         total = reused = chars = skipped = 0
         for chapter in selected["chapters"]:

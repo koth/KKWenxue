@@ -111,6 +111,44 @@ class AudioLibraryInstrumentedTest {
         clean()
     }
 
+    @Test fun storedAudioRelinksToUniqueMatchingTextAfterChapterIdChanges() {
+        clean()
+        AudioLibrary(context).use { library ->
+            library.importBundle(pack(manifest()), listOf(book))
+            val original = library.load(listOf(book)).single()
+            library.savePlaybackPosition(original, 1234)
+            val moved = book.chapters.single().copy(id = "new-chapter-id")
+            val updated = book.copy(chapters = listOf(moved))
+            val recovered = library.load(listOf(updated)).single()
+            assertEquals(moved.id, recovered.chapterId)
+            assertEquals(original.id, recovered.id)
+            assertEquals(original.file, recovered.file)
+            assertEquals(moved.audioSourceRevision, recovered.sourceRevision)
+            assertEquals(1234, library.resumePlaybackPosition(recovered))
+            assertEquals(recovered.id, library.lastPlayed(listOf(recovered))?.id)
+            assertTrue(library.load(listOf(updated.copy(chapters = listOf(moved.copy(body = "别的正文"))))).isEmpty())
+            assertTrue(library.load(listOf(updated.copy(chapters = listOf(moved, moved.copy(id = "duplicate"))))).isEmpty())
+            assertTrue(original.file.isFile)
+        }
+        clean()
+    }
+
+    @Test fun importedAudioRemainsPlayableWhenOnlineChapterBodyCacheIsMissing() {
+        clean()
+        AudioLibrary(context).use { library ->
+            assertEquals(1, library.importBundle(pack(manifest()), listOf(book)))
+            val manifestOnlyBook = book.copy(
+                chapters = listOf(book.chapters[0].copy(body = ""))
+            )
+            val recovered = library.load(listOf(manifestOnlyBook)).single()
+            assertEquals(book.chapters[0].id, recovered.chapterId)
+            assertEquals(id, recovered.id)
+            assertEquals(3000, recovered.durationMs)
+            assertEquals(book.chapters[0].text, recovered.cues.single().text)
+        }
+        clean()
+    }
+
     @Test fun importsHeadingAudioWithoutTreatingHeadingOffsetsAsBodyAnchors() {
         clean()
         val data = manifest()

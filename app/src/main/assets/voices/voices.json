@@ -1,6 +1,12 @@
 {
   "voices": [
     {
+      "speaker": "clone:xinpaishuoshuren-zonos3-v1",
+      "name": "新派说书人",
+      "codes_path": "voices/XinPaiShuoShuRen.codes.npy",
+      "reference_text": "山风拂过，少年缓缓睁开双眼，望向远处的群山。\n“这江湖，倒是比我想象中有趣。”\n他轻笑一声，提剑下山。"
+    },
+    {
       "speaker": "clone:linchuan-zonos3-v1",
       "name": "林川",
       "codes_path": "voices/LinChuan.codes.npy",

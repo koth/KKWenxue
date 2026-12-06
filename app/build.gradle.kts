@@ -19,7 +19,7 @@ val localTtsVoiceAssets = listOf(
 // Android local synthesis only consumes the encoded code files. Keep the source
 // MP3/TXT files in sounds for regeneration and reference metadata, but package
 // only the .codes.npy payload for the built-in presets.
-val localTtsVoiceCodeAssets = emptyList<String>()
+val localTtsVoiceCodeAssets = listOf("新派说书人.codes.npy")
 
 android {
     namespace = "com.kkwenxue.shanye"
@@ -29,8 +29,8 @@ android {
         applicationId = "com.kkwenxue.shanye"
         minSdk = 26
         targetSdk = 35
-        versionCode = 57
-        versionName = "0.9.37"
+        versionCode = 66
+        versionName = "0.9.46"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -59,7 +59,7 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
         inputs.file(rootProject.file("sounds/$codes"))
     }
     localTtsVoiceCodeAssets.forEach { codes ->
-        inputs.file(rootProject.file("sounds/$codes"))
+        inputs.file(localTtsVoiceDir.resolve(codes))
     }
     doLast {
         localTtsVoiceAssets.forEach { (reference, codes) ->
@@ -75,12 +75,12 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
             }
         }
         localTtsVoiceCodeAssets.forEach { codes ->
-            val encoded = rootProject.file("sounds/$codes")
+            val encoded = localTtsVoiceDir.resolve(codes)
             require(encoded.isFile && encoded.length() > 0) {
                 "缺少预编码声线：${encoded.absolutePath}"
             }
         }
-        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人、沉稳青年、利落说书人、干练说书人")
+        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人、沉稳青年、利落说书人、干练说书人、新派说书人")
     }
 }
 
@@ -100,7 +100,11 @@ val syncEmbeddedLocalTtsAssets = tasks.register<Sync>("syncEmbeddedLocalTtsAsset
         )
         // Avoid non-ASCII ZIP entry compatibility issues in AssetManager.
         rename { name ->
-            if (name == "干练说书人.codes.npy") "GanLianShuoShuRen.codes.npy" else name
+            when (name) {
+                "干练说书人.codes.npy" -> "GanLianShuoShuRen.codes.npy"
+                "新派说书人.codes.npy" -> "XinPaiShuoShuRen.codes.npy"
+                else -> name
+            }
         }
         into("voices")
     }
@@ -132,6 +136,8 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jsoup:jsoup:1.22.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")

@@ -8,10 +8,11 @@ from .catalog import DomainError
 from .config import (ENGINE, MODEL, REVISION, NORMALIZATION, SEGMENTATION,
                      OMNIVOICE_ENGINE, OMNIVOICE_MODEL, OMNIVOICE_REVISION)
 from .db import encoded
-from .voices import available_voices, DEFAULT_PRESET_ID, NARRATOR_INSTRUCTION, is_clone_speaker
+from .voices import available_voices, NARRATOR_INSTRUCTION, default_preset_for, is_clone_speaker
 from .zonos_runtime import SPEECH_PLAN, VERIFICATION, INFERENCE_REVISION
 from .zonos_voices import voice_manifest
 from .narration import VERSION as NARRATION_VERSION
+from .omnivoice_runtime import OMNIVOICE_SPEECH_PLAN
 
 
 def capabilities(settings):
@@ -24,9 +25,14 @@ def capabilities(settings):
     return dict(engine=engine,model=OMNIVOICE_MODEL if omnivoice else MODEL,
         revision=OMNIVOICE_REVISION if omnivoice else REVISION,
         engines=engines,
-        voices=available_voices(settings),default_preset_id=DEFAULT_PRESET_ID,
+        voices=available_voices(settings),default_preset_id=default_preset_for(engine),
+        default_preset_ids={ENGINE: default_preset_for(ENGINE), OMNIVOICE_ENGINE: default_preset_for(OMNIVOICE_ENGINE)},
         languages=['Chinese'],instruction=False,voice_cloning=True,
-        reference_upload=False,reference_text_required=False,preencoded_upload=True,
+        reference_upload=False,
+        # OmniVoice estimates the target length from the reference transcript,
+        # so a voice without one cannot be used with that engine at all.
+        reference_text_required=omnivoice,
+        preencoded_upload=True,
         speech_verification=VERIFICATION if settings.speech_verify else None,
         voice_clone_model=str(settings.omnivoice_model_path if omnivoice else settings.zonos_model_path),voice_design=False,
         source='published-preencoded-voices',speed_range=[.75,1.5],pause_ms_range=[0,2000])
@@ -113,16 +119,23 @@ def snapshot(db, settings, preset_id, export, engine=None):
         if not settings.omnivoice_ready:
             raise DomainError('服务器尚未安装完整的 OmniVoice Python 环境和模型',503)
         voice=voice_manifest(settings,row['speaker'],require_codes=False)
+        if not (voice.get('transcript') or '').strip():
+            # OmniVoice derives the target length from the reference transcript;
+            # without one it falls back to an unrelated English sentence and the
+            # tail of every segment is dropped.
+            raise DomainError('这个音色没有参考逐字稿，OmniVoice 无法合成；请选择带逐字稿的音色',
+                              details={'field':'speaker'})
         generation=dict(engine=OMNIVOICE_ENGINE,model=OMNIVOICE_MODEL,revision=OMNIVOICE_REVISION,
             speaker=row['speaker'],voice_name=voice.get('name',row['name']),language='Chinese',inference_mode='voice-clone-prompt',
-            inference_revision=OMNIVOICE_REVISION,verification=VERIFICATION if settings.speech_verify else None,
+            inference_revision=OMNIVOICE_REVISION,speech_plan=OMNIVOICE_SPEECH_PLAN,
+            verification=VERIFICATION if settings.speech_verify else None,
             style_source='reference-audio',text_frontend=True,seed=42,dtype='float16',
             steps=settings.omnivoice_steps,batch_size=settings.omnivoice_batch_size,
             flashinfer=settings.omnivoice_flashinfer,cuda_graph=settings.omnivoice_cuda_graph,
             cuda_graph_buckets=list(settings.omnivoice_cuda_graph_buckets),
             audio_tokenizer_device=settings.omnivoice_audio_tokenizer_device,
             speed=1.0,ref_audio_sha256=voice['audio_sha256'],ref_audio_path=voice['audio_path'],
-            ref_text=voice.get('transcript',''),normalization=NORMALIZATION,segmentation=SEGMENTATION)
+            ref_text=voice.get('transcript','').strip(),normalization=NORMALIZATION,segmentation=SEGMENTATION)
     clone_id=row['speaker'][6:] if row['speaker'].startswith('clone:') else None
     if clone_id:generation['voice_clone_ref_id']=clone_id
     return dict(voice_preset_version_id=row['id'],preset_name=row['name'],generation=generation,

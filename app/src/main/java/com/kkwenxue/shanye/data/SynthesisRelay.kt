@@ -276,6 +276,12 @@ class SynthesisRelay(connection: RelayConnection) {
 object SynthesisPayload {
     const val DEFAULT_ENGINE = "zonos3-mini-ggml-cuda"
     const val OMNIVOICE_ENGINE = "omnivoice-0.2.1-cuda"
+    const val XINPAI_VOICE_ID = "clone-xinpaishuoshuren-zonos3-v1"
+    const val DEFAULT_VOICE_ID = XINPAI_VOICE_ID
+    const val OMNIVOICE_DEFAULT_VOICE_ID = XINPAI_VOICE_ID
+    const val GANLIAN_VOICE_ID = "clone-upload-74aafeb754c30a3bdb9a0f0c"
+    fun defaultVoice(engine: String): String =
+        if (engine == OMNIVOICE_ENGINE) OMNIVOICE_DEFAULT_VOICE_ID else DEFAULT_VOICE_ID
     private val chapterNumberPattern = Regex("^第\\s*(\\d+)\\s*章")
 
     /** Number shown for the default range field, including unnumbered chapters. */

@@ -23,6 +23,7 @@ import webbrowser
 
 from .library import LocalLibrary
 from .local_synthesis import LocalSynthesisEngine, LocalSynthesisUnavailable
+from .minimax_voice_design import DEFAULT_ENDPOINT, MiniMaxError, MiniMaxVoiceDesign
 from .server_library import ServerLibrary
 from .voice_clone import LocalVoiceEncoder
 from tts.common import digest, exclusive_file_lock, has_spoken_content
@@ -39,6 +40,16 @@ class LocalVoiceCatalog:
 
     AUDIO_SUFFIXES = {".aac", ".flac", ".m4a", ".mp3", ".wav"}
     CODE_ALIASES = {"林川": "LinChuan"}
+    LIBRA_VOICES = (
+        ("nina", "Nina", "女声 · 温暖"),
+        ("sofia", "Sofia", "女声 · 轻柔"),
+        ("aliya", "Aliya", "女声 · 浓郁"),
+        ("maya", "Maya", "女声 · 亲切"),
+        ("omar", "Omar", "男声 · 深沉"),
+        ("jon", "Jon", "男声 · 清晰"),
+        ("bob", "Bob", "男声 · 故事感"),
+        ("sam", "Sam", "男声"),
+    )
 
     def __init__(self, encoder, root=None, custom_root=None):
         self.encoder = encoder
@@ -50,7 +61,33 @@ class LocalVoiceCatalog:
         ).expanduser().resolve()
         self.entries = {}
         self.published = {}
+        self.libra_available = False
         self.refresh()
+
+    def set_libra_available(self, available):
+        self.libra_available = bool(available)
+
+    def _libra_entries(self):
+        if not self.libra_available:
+            return {}
+        return {
+            f"libra-{voice}": {
+                "id": f"libra-{voice}",
+                "name": f"Libra · {label}",
+                "speaker": f"libra:{voice}",
+                "instruct": "documentary",
+                "audio": None,
+                "codes": None,
+                "text": None,
+                "ready": True,
+                "omnivoice_ready": False,
+                "libra_ready": True,
+                "libra_voice": voice,
+                "ready_reason": description,
+                "builtin": True,
+            }
+            for voice, label, description in self.LIBRA_VOICES
+        }
 
     def refresh(self):
         self.entries = {}
@@ -107,6 +144,13 @@ class LocalVoiceCatalog:
 
     def _voice(self, entry):
         status = entry["ready_reason"]
+        engines = []
+        if entry.get("ready") and entry.get("codes"):
+            engines.append("zonos3")
+        if entry.get("omnivoice_ready"):
+            engines.append("omnivoice")
+        if entry.get("libra_ready"):
+            engines.append("libra")
         return {
             "id": entry["id"],
             "preset_id": entry["id"],
@@ -117,16 +161,10 @@ class LocalVoiceCatalog:
             "local": True,
             "ready": entry["ready"],
             "omnivoice_ready": entry["omnivoice_ready"],
-            "engines": [
-                engine
-                for engine, available in (
-                    ("zonos3", entry["ready"]),
-                    ("omnivoice", entry["omnivoice_ready"]),
-                )
-                if available
-            ],
-            "audio_filename": entry["audio"].name,
+            "engines": engines,
+            "audio_filename": entry["audio"].name if entry.get("audio") else "",
             "transcript_available": bool(entry["text"]),
+            "libra_voice": entry.get("libra_voice", ""),
         }
 
     def _preset(self, entry):
@@ -135,7 +173,7 @@ class LocalVoiceCatalog:
             "id": entry["id"],
             "name": entry["name"],
             "speaker": entry["speaker"],
-            "instruct": LOCAL_NARRATOR_INSTRUCTION,
+            "instruct": entry.get("instruct", LOCAL_NARRATOR_INSTRUCTION),
             "export": {
                 "speed": 1.0,
                 "pause_ms": 180,
@@ -148,6 +186,7 @@ class LocalVoiceCatalog:
             "local": True,
             "ready": entry["ready"],
             "omnivoice_ready": entry["omnivoice_ready"],
+            "libra_ready": entry.get("libra_ready", False),
         }
 
     @staticmethod
@@ -222,12 +261,21 @@ class LocalVoiceCatalog:
     def voices(self, remote_library):
         self.refresh()
         remote = self._remote(remote_library, "/api/v1/voices")
-        local = [self._voice(entry) for entry in self.entries.values()]
+        local_entries = list(self.entries.values())
+        if not remote_library.transport.online:
+            local_entries.extend(self._libra_entries().values())
+        local = [self._voice(entry) for entry in local_entries]
+        default = remote.get("default_preset_id")
+        if default:
+            published_default = [voice for voice in remote.get("voices", []) if voice["preset_id"] == default]
+            local = self._merge(published_default, local, "label")
         voices = self._merge(local, remote.get("voices", []), "label")
-        default = next(
-            (voice["preset_id"] for voice in local if voice["label"] == "说书先生"),
-            local[0]["preset_id"] if local else remote.get("default_preset_id", ""),
-        )
+        if not default:
+            default = next(
+                (voice["preset_id"] for name in ("新派说书人", "说书先生")
+                 for voice in local if voice["label"] == name),
+                local[0]["preset_id"] if local else "",
+            )
         return {
             **remote,
             "engine": remote.get("engine", "local-catalog"),
@@ -242,8 +290,14 @@ class LocalVoiceCatalog:
     def presets(self, remote_library):
         self.refresh()
         remote = self._remote(remote_library, "/api/v1/presets")
-        local = [self._preset(entry) for entry in self.entries.values()]
-        return {"items": self._merge(local, remote.get("items", []), "name")}
+        local_entries = list(self.entries.values())
+        if not remote_library.transport.online:
+            local_entries.extend(self._libra_entries().values())
+        local = [self._preset(entry) for entry in local_entries]
+        published = remote.get("items", [])
+        preferred = [item for item in published if item["id"] == "clone-xinpaishuoshuren-zonos3-v1"]
+        local = self._merge(preferred, local, "name")
+        return {"items": self._merge(local, published, "name")}
 
     def is_local(self, identifier):
         self.refresh()
@@ -262,7 +316,7 @@ class LocalVoiceCatalog:
         """Return a local voice entry for offline synthesis without publishing it."""
         self.refresh()
         key = self._key(identifier)
-        return self.entries.get(key)
+        return self.entries.get(key) or self._libra_entries().get(identifier)
 
     def publish(self, identifier, remote_library):
         self.refresh()
@@ -302,10 +356,11 @@ class LocalVoiceCatalog:
 
 class Transport:
     def __init__(
-        self, host, port, remote_port, remote_state, token_file=None, direct=False
+        self, host, port, remote_port, remote_state, token_file=None, direct=False, offline=False
     ):
         self.host, self.port, self.remote_port = host, port, remote_port
         self.remote_state, self.direct = remote_state, direct
+        self.offline = offline
         self.token_file = token_file
         self.process = None
         self.thread = None
@@ -444,6 +499,9 @@ class Transport:
             connection.close()
 
     def start(self):
+        if self.offline:
+            self.online = False
+            return False
         if self.direct:
             self.credential()
             self.online = True
@@ -705,6 +763,41 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, self.server.voice_catalog.voices(self.server.remote_library))
             except Exception as exc:
                 return self.reply(502,{'error':{'message':str(exc)}})
+        if path == "/api/v1/minimax/voice-design" and write:
+            try:
+                payload = self.read_json()
+                result = MiniMaxVoiceDesign(payload.get("endpoint") or DEFAULT_ENDPOINT).design(
+                    payload.get("api_key", ""),
+                    payload.get("prompt", ""),
+                    payload.get("preview_text", ""),
+                    payload.get("voice_id", ""),
+                )
+                return self.reply(200, {
+                    "voice_id": result.voice_id,
+                    "audio_base64": result.audio_base64,
+                    "mime_type": "audio/mpeg",
+                })
+            except MiniMaxError as exc:
+                return self.reply(422, {"error": {"message": str(exc)}})
+        if path == "/api/v1/minimax/t2a" and write:
+            try:
+                payload = self.read_json()
+                result = MiniMaxVoiceDesign(payload.get("endpoint") or DEFAULT_ENDPOINT).synthesize(
+                    payload.get("api_key", ""),
+                    payload.get("voice_id", ""),
+                    payload.get("text", ""),
+                    payload.get("model", "speech-2.8-hd"),
+                    payload.get("speed", 1.0),
+                    payload.get("pitch", 0),
+                    payload.get("volume", 1.0),
+                )
+                return self.reply(200, {
+                    "voice_id": result.voice_id,
+                    "audio_base64": result.audio_base64,
+                    "mime_type": "audio/mpeg",
+                })
+            except MiniMaxError as exc:
+                return self.reply(422, {"error": {"message": str(exc)}})
         if path == '/api/v1/voice-clones' and write:
             try:
                 length=int(self.headers.get('Content-Length','0'))
@@ -1015,6 +1108,7 @@ def make_server(transport, port=17861, dist=ROOT / "web/dist", library_path=None
     server.voice_encoder = LocalVoiceEncoder()
     server.voice_catalog = LocalVoiceCatalog(server.voice_encoder)
     server.local_synthesis = LocalSynthesisEngine()
+    server.voice_catalog.set_libra_available(server.local_synthesis.libra_ready)
 
     def offline_health():
         disk = shutil.disk_usage(ROOT)
@@ -1073,6 +1167,9 @@ def main():
     parser.add_argument(
         "--direct", action="store_true", help="Connect a local API for development"
     )
+    parser.add_argument(
+        "--offline", action="store_true", help="只启动本地书库和离线试听，不连接或重试服务器"
+    )
     parser.add_argument("--open", action="store_true")
     parser.add_argument("--library", type=Path, help="可选的只读阅读器 SQLite；不指定时使用本地拉取书库")
     parser.add_argument("--downloads",type=Path,default=DEFAULT_DOWNLOADS,help="从服务器拉取的原文缓存数据库")
@@ -1084,6 +1181,7 @@ def main():
         args.remote_state,
         args.token_file,
         args.direct,
+        args.offline,
     )
     # Bind UI first; do not create a tunnel if the UI port is occupied.
     server = make_server(transport, args.port, library_path=args.library,downloads_path=args.downloads)
@@ -1093,8 +1191,9 @@ def main():
         print(f"山页语音工作台：{url}", flush=True)
         if not connected:
             print(
-                "已进入本地模式；服务器连接将在后台重试，"
-                "本地书库和预览仍可使用。",
+                "已进入本地模式；"
+                + ("不会连接服务器。" if args.offline else "服务器连接将在后台重试。")
+                + "本地书库和预览仍可使用。",
                 file=sys.stderr,
                 flush=True,
             )

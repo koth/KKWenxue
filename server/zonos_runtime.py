@@ -90,7 +90,9 @@ def bounded_generation_texts(text, maximum=GENERATION_MAX_CHARS):
     The catalog keeps its 160-character source segments for stable IDs and
     Android UTF-16 anchors.  ZONOS is more reliable when a long segment is
     sent as several complete clauses instead of one request, so this is an
-    inference-only boundary.  No text is removed and no reader cue changes.
+    inference-only boundary. A chunk may end only after punctuation. If a
+    passage has no punctuation, keep it whole rather than cutting through a
+    word or clause. No text is removed and no reader cue changes.
     """
     if len(text) <= maximum:
         return [text]
@@ -99,7 +101,7 @@ def bounded_generation_texts(text, maximum=GENERATION_MAX_CHARS):
     boundaries=[]
     index=0
     while index < len(text):
-        if text[index] in '，,；;：:。！？!?…\n':
+        if text[index] in '，,；;：:。！？!?…':
             end=index+1
             while end < len(text) and (text[end] in CLOSERS or text[end] in '。！？!?…'):
                 end += 1
@@ -112,19 +114,20 @@ def bounded_generation_texts(text, maximum=GENERATION_MAX_CHARS):
     while len(text)-start > maximum:
         limit=start+maximum
         lower=start+max(24, maximum//2)
-        candidates=[point for point in boundaries if lower <= point <= limit]
+        candidates=[point for point in boundaries if start < point <= limit]
         if candidates:
             target=start+round(maximum*.82)
-            cut=min(candidates,key=lambda point: abs(point-target))
+            safe=[point for point in candidates if point >= lower] or candidates
+            cut=min(safe,key=lambda point: abs(point-target))
         else:
-            cut=limit
-            # Avoid splitting an ASCII word when a nearby whitespace boundary
-            # is available, without ever exceeding the hard bound.
-            spaces=[point for point in range(lower,limit+1) if text[point-1].isspace()]
-            if spaces:
-                cut=max(spaces)
+            future=[point for point in boundaries if point > start]
+            if not future:
+                break
+            # Keep the boundary on punctuation even when the next complete
+            # clause is a little longer than the inference target.
+            cut=future[0]
         if cut <= start or cut >= len(text):
-            raise ValueError('无法安全切分原生朗读片段')
+            break
         result.append(text[start:cut])
         start=cut
     if start < len(text):
@@ -281,7 +284,11 @@ class ZonosEngine:
                     if len(fragments) > 1:
                         fade = min(192, len(clip)//2)
                         if index: clip[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
-                        if fragment['pause_ms']: clip[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+                        if index < len(fragments) - 1:
+                            # Inference-only chunks end at punctuation. Fade
+                            # the previous chunk out as well as the next one in
+                            # so the join never sounds like a hard splice.
+                            clip[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
                     arrays.append(clip)
                     generated_clips.append(clip)
                     cursor += len(clip)
@@ -296,7 +303,9 @@ class ZonosEngine:
                         cursor += frames
                 if not arrays: raise ValueError('当前分段没有可朗读文本')
                 samples=np.concatenate(arrays)
-                if config.get('verification'):
+                if config.get('verification_override'):
+                    execution['verification_overridden']=config['verification_override']
+                if config.get('verification') and not config.get('verification_override'):
                     if config['verification'] not in (VERIFICATION,LEGACY_VERIFICATION):raise RuntimeError('未知的内容校验策略')
                     began=time.monotonic();report=content_report(self.verifier.verify(row['spoken_text'],samples))
                     execution['verification_checks'].append(report)

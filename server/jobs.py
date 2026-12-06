@@ -10,6 +10,7 @@ from .config import ENGINE, OMNIVOICE_ENGINE
 from .db import encoded, event, transaction
 from .presets import snapshot
 from .narration import chapter_parts, store_headings
+from .voices import default_preset_for
 
 TERMINAL = {"succeeded", "partial_failed", "failed", "cancelled"}
 
@@ -72,7 +73,7 @@ def submit(db, settings, request, key, kind="synthesis", parent=None, frozen=Non
     config = frozen or snapshot(
         db,
         settings,
-        request["voice_preset_version_id"],
+        request.get("voice_preset_version_id") or default_preset_for(request.get("engine") or settings.active_engine),
         request.get("export"),
         request.get("engine"),
     )
@@ -90,7 +91,12 @@ def submit(db, settings, request, key, kind="synthesis", parent=None, frozen=Non
     chapters = selected["chapters"]
     if kind == "preview" and len(chapters) != 1:
         raise DomainError("试听请选择一个章节")
-    variant = digest(encoded(config["generation"]))
+    # The manual QA exception changes neither voice nor generated audio. Keep
+    # the original cache variant so successful segments are still reused.
+    variant = digest(encoded({
+        key: value for key, value in config["generation"].items()
+        if key != "verification_override"
+    }))
     identifier = uuid.uuid4().hex
     generation = (
         parent["generation_id"]
@@ -358,8 +364,17 @@ def claim(db, settings, owner, role, preview_streak=0):
                 if preview_streak < 3
                 else "CASE WHEN kind='preview' THEN 1 ELSE 0 END"
             )
-            row = db.execute(f"""SELECT * FROM jobs WHERE owner IS NULL AND desired='run' AND kind IN ('synthesis','preview')
-                AND state IN ('queued','running') ORDER BY {order},created LIMIT 1""").fetchone()
+            row = db.execute(f"""WITH pending AS (
+                SELECT j.*,COALESCE(MIN(c.chapter_index),2147483647) AS chapter_order,
+                MIN(j.created) OVER (PARTITION BY json_extract(j.request_json,'$.book_id')) AS book_created
+                FROM jobs j
+                LEFT JOIN job_chapters jc ON jc.job_id=j.id
+                LEFT JOIN revisions r ON r.id=jc.revision_id
+                LEFT JOIN chapters c ON c.id=r.chapter_id
+                WHERE j.owner IS NULL AND j.desired='run' AND j.kind IN ('synthesis','preview')
+                  AND j.state IN ('queued','running') GROUP BY j.id
+            ) SELECT * FROM pending
+            ORDER BY {order},book_created,chapter_order,created,id LIMIT 1""").fetchone()
         if not row:
             return None
         token = uuid.uuid4().hex

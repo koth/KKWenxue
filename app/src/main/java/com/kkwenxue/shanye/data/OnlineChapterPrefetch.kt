@@ -21,7 +21,8 @@ internal data class CacheItem(
     val scope: String,
     val attempts: Int,
     val chapterIndex: Int,
-    val chapterTitle: String
+    val chapterTitle: String,
+    val explicitlyRetried: Boolean = false
 )
 
 /** Stable chapter IDs and per-item checkpoints are persisted; WorkManager input stays under 10KB. */
@@ -76,25 +77,27 @@ internal class ChapterQueue(context: Context) : SQLiteOpenHelper(context, "onlin
                 )
                 if(scope!="adjacent")db.execSQL("UPDATE items SET state='queued' WHERE job_id=? AND chapter_id=? AND state='completed'",arrayOf(id,book.chapters[index].id))
             }
-            db.execSQL("UPDATE items SET state='queued',attempts=0,next_at=0,error=NULL WHERE job_id=? AND state='failed'", arrayOf(id))
+            if (scope != "adjacent") {
+                db.execSQL("UPDATE items SET state='queued',attempts=0,next_at=0,error=NULL WHERE job_id=? AND state='failed'", arrayOf(id))
+            }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         changed(); return id
     }
     fun next(now: Long = System.currentTimeMillis()): CacheItem? = readableDatabase.rawQuery(
-        "SELECT i.job_id,j.book_id,i.chapter_id,j.scope,i.attempts,i.chapter_index,i.chapter_title FROM items i JOIN jobs j ON j.id=i.job_id WHERE j.state='running' AND i.state='queued' AND i.next_at<=? ORDER BY i.priority DESC,j.updated_at DESC,i.ordinal LIMIT 1", arrayOf(now.toString())
+        "SELECT i.job_id,j.book_id,i.chapter_id,j.scope,i.attempts,i.chapter_index,i.chapter_title,i.next_at<0 FROM items i JOIN jobs j ON j.id=i.job_id WHERE j.state='running' AND i.state='queued' AND i.next_at<=? ORDER BY i.priority DESC,j.updated_at DESC,i.ordinal LIMIT 1", arrayOf(now.toString())
     ).use { r ->
         if(!r.moveToFirst()) null
-        else CacheItem(r.getString(0),r.getString(1),r.getString(2),r.getString(3),r.getInt(4),r.getInt(5),r.getString(6))
+        else CacheItem(r.getString(0),r.getString(1),r.getString(2),r.getString(3),r.getInt(4),r.getInt(5),r.getString(6),r.getInt(7)!=0)
     }
     fun hasPending(): Boolean = readableDatabase.rawQuery("SELECT 1 FROM items i JOIN jobs j ON j.id=i.job_id WHERE j.state='running' AND i.state='queued' LIMIT 1", null).use { it.moveToFirst() }
     fun nextDelay(): Long? = readableDatabase.rawQuery("SELECT MIN(i.next_at) FROM items i JOIN jobs j ON j.id=i.job_id WHERE j.state='running' AND i.state='queued'",null).use { r ->
         if(!r.moveToFirst() || r.isNull(0))null else (r.getLong(0)-System.currentTimeMillis()).coerceAtLeast(0)
     }
-    fun finish(item: CacheItem, error: String? = null, retryable: Boolean = true) {
+    fun finish(item: CacheItem, error: String? = null, retryable: Boolean = true, minimumDelayMs: Long = 0) {
         val attempts = item.attempts + if(error==null)0 else 1
         val state = if(error==null)"completed" else if(retryable && attempts<MAX_ATTEMPTS)"queued" else "failed"
-        val nextAt = if(state=="queued") System.currentTimeMillis() + retryDelay(attempts) else 0L
+        val nextAt = if(state=="queued") System.currentTimeMillis() + maxOf(retryDelay(attempts), minimumDelayMs) else 0L
         writableDatabase.execSQL("UPDATE items SET state=?,attempts=?,next_at=?,error=? WHERE job_id=? AND chapter_id=?", arrayOf<Any?>(state,attempts,nextAt,error,item.jobId,item.chapterId))
         changed()
     }
@@ -117,7 +120,8 @@ internal class ChapterQueue(context: Context) : SQLiteOpenHelper(context, "onlin
     fun pause(book: Book) { writableDatabase.execSQL("UPDATE jobs SET state='paused' WHERE book_id=?",arrayOf(book.id)); changed() }
     fun resume(book: Book) {
         writableDatabase.execSQL("UPDATE jobs SET state='running' WHERE book_id=?",arrayOf(book.id))
-        writableDatabase.execSQL("UPDATE items SET state='queued',attempts=0,next_at=0,error=NULL WHERE state='failed' AND job_id IN (SELECT id FROM jobs WHERE book_id=?)",arrayOf(book.id)); changed()
+        // A negative next_at marks a user-triggered attempt. finish() replaces it with normal scheduling.
+        writableDatabase.execSQL("UPDATE items SET state='queued',attempts=0,next_at=-1,error=NULL WHERE state='failed' AND job_id IN (SELECT id FROM jobs WHERE book_id=?)",arrayOf(book.id)); changed()
     }
     fun jobs(bookId: String): List<CacheJob> = readableDatabase.rawQuery("SELECT id,scope,state FROM jobs WHERE book_id=? ORDER BY updated_at DESC",arrayOf(bookId)).use { jobs ->
         buildList {
@@ -128,7 +132,12 @@ internal class ChapterQueue(context: Context) : SQLiteOpenHelper(context, "onlin
                 readableDatabase.rawQuery("SELECT chapter_id,state,error FROM items WHERE job_id=? ORDER BY ordinal",arrayOf(id)).use { items ->
                     while(items.moveToNext()) { total++; if(items.getString(1)=="completed")completed++; if(items.getString(1)=="failed")failures+=items.getString(0) to items.getString(2).orEmpty() }
                 }
-                val state=if(jobs.getString(2)=="paused")"paused" else if(total==completed)"completed" else if(completed+failures.size==total)"partial" else "running"
+                val state = when {
+                    total == completed -> "completed"
+                    completed + failures.size == total -> "partial"
+                    jobs.getString(2) == "paused" -> "paused"
+                    else -> "running"
+                }
                 add(CacheJob(id,bookId,jobs.getString(1),state,total,completed,failures))
             }
         }
@@ -158,40 +167,19 @@ class OnlineChapterPrefetchWorker(appContext: Context, params: WorkerParameters)
                 try {
                     val book=runInterruptible(Dispatchers.IO){BookDatabase(applicationContext).use{it.load(queuedItem.bookId).firstOrNull()}} ?: error("书籍已不在书架")
                     val store = OnlineChapterStore(applicationContext)
-                    var current = book
-                    var index = resolveChapterIndex(current, activeItem)
-                    if (current.chapters[index].id != activeItem.chapterId) {
-                        val retargeted = runInterruptible(Dispatchers.IO) {
+                    val indexBeforeLoad = resolveChapterIndex(book, activeItem)
+                    val (current, index) = store.loadWithManifestRecovery(
+                        book, indexBeforeLoad, interactive = false, force = activeItem.explicitlyRetried
+                    )
+                    val resolved = current.chapters[index]
+                    if (resolved.id != activeItem.chapterId) {
+                        activeItem = runInterruptible(Dispatchers.IO) {
                             ChapterQueue(applicationContext).use {
-                                it.retarget(activeItem, current.chapters[index].id, index, current.chapters[index].title)
+                                it.retarget(activeItem, resolved.id, index, resolved.title)
                             }
                         }
-                        activeItem = retargeted
-                    }
-                    try {
-                        current = store.load(current,index,interactive=false)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (error: Exception) {
-                        // A catalog revision can advance between manifest
-                        // loading and the chapter request. Refresh once and
-                        // retry the same stable chapter instead of marking it
-                        // as a cache failure that requires user intervention.
-                        if (!isStaleManifest(error)) throw error
-                        current = store.refreshManifest(current)
-                        index = resolveChapterIndex(current, activeItem)
-                        if (current.chapters[index].id != activeItem.chapterId) {
-                            val retargeted = runInterruptible(Dispatchers.IO) {
-                                ChapterQueue(applicationContext).use {
-                                    it.retarget(activeItem, current.chapters[index].id, index, current.chapters[index].title)
-                                }
-                            }
-                            activeItem = retargeted
-                        }
-                        current = store.load(current, index, interactive=false)
                     }
                     if(activeItem.scope!="adjacent") {
-                        val resolved = current.chapters[index]
                         runInterruptible(Dispatchers.IO) {
                             store.protect(
                                 current.id,
@@ -203,7 +191,16 @@ class OnlineChapterPrefetchWorker(appContext: Context, params: WorkerParameters)
                     runInterruptible(Dispatchers.IO){ChapterQueue(applicationContext).use { it.finish(activeItem) }}
                 } catch(cancelled: CancellationException) { throw cancelled
                 } catch(error: Exception) {
-                    runInterruptible(Dispatchers.IO){ChapterQueue(applicationContext).use { it.finish(activeItem,error.message ?: "章节下载失败",isRetryable(error)) }}
+                    val stale = error.needsChapterManifestRefresh()
+                    val retryable = error.isTransientChapterFailure() || error is ChapterManifestChanged ||
+                        (error is CatalogHttpException && stale && (error.status == 409 || error.code == "stale_revision"))
+                    val upstream = (error as? CatalogHttpException)?.isUpstreamFailure == true
+                    runInterruptible(Dispatchers.IO) {
+                        ChapterQueue(applicationContext).use {
+                            it.finish(activeItem, error.message ?: "章节下载失败", retryable,
+                                minimumDelayMs = if (upstream || stale) OnlineChapterStore.UPSTREAM_COOLDOWN_MS else 0)
+                        }
+                    }
                 }
             }
             // A successful batch starts fresh work; it must not accumulate retry
@@ -214,36 +211,11 @@ class OnlineChapterPrefetchWorker(appContext: Context, params: WorkerParameters)
     }
     companion object {
         private const val WORK_NAME="online-chapter-queue"
-        private fun isStaleManifest(error: Exception): Boolean {
-            val message = error.message.orEmpty()
-            return message.contains("章节目录版本已变化") ||
-                message.contains("目录已更新") ||
-                message.contains("目录版本已变化") ||
-                message.contains("刷新目录") ||
-                message.contains("章节不在当前目录中") ||
-                message.contains("章节不存在") ||
-                message.contains("来源章节不存在") ||
-                message.contains("章节身份不匹配") ||
-                message.contains("章节正文校验失败") ||
-                message.contains("章节大小校验失败") ||
-                message.contains("HTTP 409")
-        }
-        private fun isRetryable(error: Exception): Boolean {
-            val message = error.message.orEmpty()
-            return !(
-                message.contains("书籍已不在书架") ||
-                    message.contains("章节已从目录移除") ||
-                    message.contains("目录更新后找不到原章节") ||
-                    message.contains("章节身份无效")
-                )
-        }
         private fun resolveChapterIndex(book: Book, item: CacheItem): Int {
             book.chapters.indexOfFirst { it.id == item.chapterId }.takeIf { it >= 0 }?.let { return it }
-            item.chapterIndex.takeIf { it in book.chapters.indices }
-                ?.takeIf { item.chapterTitle.isBlank() || book.chapters[it].title == item.chapterTitle }
-                ?.let { return it }
-            book.chapters.indexOfFirst { it.title == item.chapterTitle }.takeIf { it >= 0 }?.let { return it }
-            item.chapterIndex.takeIf { it in book.chapters.indices }?.let { return it }
+            if (item.chapterTitle.isNotBlank()) {
+                book.chapters.indices.singleOrNull { book.chapters[it].title == item.chapterTitle }?.let { return it }
+            }
             error("章节已从目录移除")
         }
         private fun wake(context: Context,delayMs: Long=0) {

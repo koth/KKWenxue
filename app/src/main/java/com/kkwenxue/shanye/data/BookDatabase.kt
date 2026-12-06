@@ -131,6 +131,44 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
         } finally { db.endTransaction() }
     }
 
+    internal fun chapterManifestIsCurrent(book: Book): Boolean = readableDatabase.rawQuery(
+        "SELECT active_revision FROM books WHERE id=?",
+        arrayOf(book.id)
+    ).use { rows -> !rows.moveToFirst() || rows.getString(0) == book.activeRevision }
+
+    internal fun directChapterBindingIsCurrent(book: Book, chapter: Chapter, chapterIndex: Int): Boolean =
+        readableDatabase.rawQuery(
+            """SELECT 1 FROM books b
+                JOIN online_bindings binding ON binding.book_id=b.id
+                JOIN chapters c ON c.book_id=b.id
+                WHERE b.id=? AND coalesce(b.catalog_book_id,b.remote_book_id)=CAST(? AS INTEGER) AND b.active_revision=?
+                    AND binding.remote_book_id=? AND binding.active_revision=? AND binding.source=?
+                    AND coalesce(nullif(b.remote_source,'catalog'),binding.source)=binding.source
+                    AND c.id=? AND c.chapter_index=? AND c.title=? AND coalesce(c.body_sha256,'')=?""",
+            arrayOf(book.id, book.catalogBookId.toString(), book.activeRevision.orEmpty(),
+                book.catalogBookId.toString(), book.activeRevision.orEmpty(), book.catalogSourceKey.orEmpty(),
+                chapter.id, chapterIndex.toString(), chapter.title, chapter.bodySha256.orEmpty())
+        ).use { it.moveToFirst() }
+
+    internal fun saveRefreshedManifest(previous: Book, refreshed: Book): Book {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val current = load(previous.id).firstOrNull()
+            val result = if (current != null && !current.hasSameChapterManifest(previous)) {
+                current
+            } else if (refreshed.hasSameChapterManifest(current ?: previous)) {
+                current ?: previous
+            } else {
+                refreshed.also { save(it) }
+            }
+            db.setTransactionSuccessful()
+            return result
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun load(bookId: String? = null): List<Book> {
         val db = readableDatabase
         val result = mutableListOf<Book>()

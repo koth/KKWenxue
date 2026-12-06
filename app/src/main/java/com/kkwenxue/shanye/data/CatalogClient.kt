@@ -168,7 +168,15 @@ data class OnlineUpdatePlan(
     }
 }
 
+internal class CatalogHttpException(val status: Int, val code: String?, message: String) : IOException(message) {
+    val permitsDirectChapterSource: Boolean get() = code == "source_google_redirect"
+    val isUpstreamFailure: Boolean
+        get() = permitsDirectChapterSource || status == 502 || code == "source_unavailable" ||
+            code == "source_rejected" || code == "source_http"
+}
+
 class CatalogClient(private val baseUrl: String = BASE_URL) {
+    internal val endpointKey: String get() = baseUrl.trimEnd('/')
     fun search(query: String, limit: Int = 20): List<CatalogBook> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
@@ -385,6 +393,52 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         return manifest.copy(chapters=ordered,nextCursor=null)
     }
 
+    internal data class DirectChapterRef(
+        val externalBookId: String,
+        val externalChapterId: String,
+        val bodySha256: String?
+    )
+
+    /** The source manifest endpoint only returns rows for a confirmed, unambiguous binding. */
+    internal fun directChapterRef(
+        book: Book,
+        chapter: Chapter,
+        chapterId: Long,
+        chapterIndex: Int,
+        sourceKey: String,
+        budget: ChapterDownloadBudget
+    ): DirectChapterRef {
+        val bookId = requireNotNull(book.catalogBookId)
+        val revision = requireNotNull(book.activeRevision)
+        val cursor = if (chapterIndex == 0) "" else "&cursor=${chapterIndex - 1}"
+        val url = "$endpointKey/v1/catalog/books/$bookId/manifest?limit=1$cursor" +
+            "&revision=${URLEncoder.encode(revision, "UTF-8")}&source=${URLEncoder.encode(sourceKey, "UTF-8")}"
+        val response = budget.get(url, "application/json", 64 * 1024)
+        val detail = response.bytes.toString(Charsets.UTF_8)
+        if (response.status != 200) throw httpError(response.status, "章节目录", detail)
+        val manifest = JSONObject(detail)
+        val items = manifest.getJSONArray("items")
+        if (manifest.getLong("bookId") != bookId || manifest.opt("sourceKey") != sourceKey ||
+            manifest.getString("revision") != revision || manifest.getInt("chapterCount") != book.chapters.size ||
+            items.length() != 1
+        ) throw ChapterManifestChanged("书源直连章节目录已变化")
+
+        val item = items.getJSONObject(0)
+        val hash = item.opt("bodySha256") as? String
+        if (item.getLong("chapterId") != chapterId || item.getInt("index") != chapterIndex ||
+            item.getString("title") != chapter.title ||
+            (chapter.bodySha256 != null && chapter.bodySha256 != hash)
+        ) throw ChapterManifestChanged("书源直连章节目录身份不匹配")
+
+        val externalBookId = manifest.opt("externalBookId") as? String
+        val externalChapterId = item.opt("externalChapterId") as? String
+        if (externalBookId == null || !DirectChapterSource.validId(externalBookId) ||
+            externalChapterId == null || !DirectChapterSource.validId(externalChapterId) ||
+            (hash != null && !hash.matches(Regex("[a-f0-9]{64}")))
+        ) throw IOException("书源直连章节目录缺少有效书源身份")
+        return DirectChapterRef(externalBookId, externalChapterId, hash)
+    }
+
     fun chapter(bookId: Long, sourceId: Long, etag: String? = null, revision: String? = null, sourceKey: String? = null): CatalogChapterContent? {
         val suffix = buildString {
             val params = mutableListOf<String>()
@@ -399,13 +453,14 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
             // chapter from the source site first. Keep the client from
             // giving up while that bounded server-side fetch is in progress.
             connectTimeout = 20_000; readTimeout = 180_000
+            instanceFollowRedirects = false
             setRequestProperty("Accept", "application/json")
             etag?.let { setRequestProperty("If-None-Match", it) }
         }
         return try {
             val status = connection.responseCode
             if (status == HttpURLConnection.HTTP_NOT_MODIFIED) return null
-            if (status !in 200..299) error(errorMessage(connection, status, "章节正文"))
+            if (status !in 200..299) throw httpError(connection, status, "章节正文")
             val value = connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
             CatalogChapterContent(value.getLong("bookId"), value.optLong("sourceId", value.optLong("index", sourceId)), value.getString("chapterId"),
                 value.getString("revision"), value.getString("body"), value.getLong("bytes"), value.getString("sha256"),
@@ -503,7 +558,7 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         try {
             val status=connection.responseCode
             if(status==202)return false
-            if(status !in listOf(200,206))throw IOException(errorMessage(connection,status,"正文下载"))
+            if(status !in listOf(200,206))throw httpError(connection,status,"正文下载")
             val append=status==206
             if(append) {
                 val expected="bytes $offset-${(task.bytes ?: 0)-1}/${task.bytes}"
@@ -534,6 +589,7 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         val url = baseUrl.trimEnd('/') + path
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method; connectTimeout = 15_000; readTimeout = 180_000
+            instanceFollowRedirects = false
             setRequestProperty("Accept", "application/json")
             if (method == "POST") {
                 doOutput = true
@@ -546,34 +602,40 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         return try {
             val c = connection
             val status = c.responseCode
-            if (status !in 200..299) error(errorMessage(c, status, "目录服务"))
+            if (status !in 200..299) throw httpError(c, status, "目录服务")
             c.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
         } finally { connection.disconnect() }
     }
 
-    private fun errorMessage(connection: HttpURLConnection, status: Int, stage: String): String {
+    private fun httpError(connection: HttpURLConnection, status: Int, stage: String): CatalogHttpException {
         val detail = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-            val buffer = CharArray(240)
-            val read = reader.read(buffer)
-            if (read > 0) String(buffer, 0, read).trim() else ""
+            val buffer = CharArray(4096)
+            var length = 0
+            while (length < buffer.size) {
+                val read = reader.read(buffer, length, buffer.size - length)
+                if (read <= 0) break
+                length += read
+            }
+            String(buffer, 0, length).trim()
         }.orEmpty()
-        val safeDetail = if (detail.startsWith("{")) {
-            runCatching {
-                val json = JSONObject(detail)
-                val code = json.optString("code")
-                val message = json.optString("error")
-                when (code) {
-                    "manifest_unavailable" -> "章节目录暂不可用，请稍后重试"
-                    "book_not_found" -> "在线书籍不存在"
-                    "chapter_not_found" -> "章节不在当前目录中"
-                    "body_too_large" -> "章节正文超过大小限制"
-                    "parse_failed" -> "章节正文解析失败"
-                    "source_unavailable", "source_http" -> "书源暂时不可用，请稍后重试"
-                    else -> message
-                }
-            }.getOrDefault("")
-        } else detail
-        return "$stage HTTP $status" + if (safeDetail.isBlank() || safeDetail.startsWith("<")) "" else "：$safeDetail"
+        return httpError(status, stage, detail)
+    }
+
+    private fun httpError(status: Int, stage: String, detail: String): CatalogHttpException {
+        val json = if (detail.startsWith("{")) runCatching { JSONObject(detail) }.getOrNull() else null
+        val code = (json?.opt("code") as? String)?.takeIf { it.isNotBlank() }
+        val safeDetail = when (code) {
+            "manifest_unavailable" -> "章节目录暂不可用，请稍后重试"
+            "book_not_found" -> "在线书籍不存在"
+            "chapter_not_found" -> "章节不在当前目录中"
+            "body_too_large" -> "章节正文超过大小限制"
+            "parse_failed" -> "章节正文解析失败"
+            "source_rejected", "source_google_redirect" -> "当前书源未向中转提供正文。可在书架的书籍菜单中选择「切换来源」。"
+            "source_unavailable", "source_http" -> "书源暂时未能返回正文，请稍后重试。"
+            else -> json?.optString("error") ?: detail.takeUnless { it.startsWith("{") }.orEmpty()
+        }.take(240)
+        val message = "$stage HTTP $status" + if (safeDetail.isBlank() || safeDetail.startsWith("<")) "" else "：$safeDetail"
+        return CatalogHttpException(status, code, message)
     }
 
     private fun parsePrefetch(value: JSONObject): CatalogPrefetchTask = CatalogPrefetchTask(

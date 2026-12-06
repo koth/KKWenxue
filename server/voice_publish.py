@@ -11,10 +11,10 @@ from tts.audio import atomic_bytes
 from tts.common import digest, exclusive_file_lock, file_digest
 from .catalog import DomainError
 from .db import encoded, transaction
-from .voices import NARRATOR_INSTRUCTION
+from .voices import BUILTIN_CLONE_PRESETS, NARRATOR_INSTRUCTION
 
 
-def publish_reference(db, settings, payload):
+def publish_reference(db, settings, payload, *, builtin_id=None):
     try:
         name=payload['name'].strip()
         transcript=payload.get('ref_text','').strip()
@@ -37,7 +37,17 @@ def publish_reference(db, settings, payload):
             raise ValueError('参考编码须为 [T,10] 且取值为 0–4095')
     except (KeyError,TypeError,ValueError,wave.Error,EOFError) as exc:
         raise DomainError(str(exc) or '参考音色格式无效') from exc
-    identifier='upload-'+digest(encoded([name,payload['audio_sha256'],payload['codes_sha256'],transcript]))[:24]
+    if builtin_id is None:
+        identifier = 'upload-' + digest(encoded([name, payload['audio_sha256'], payload['codes_sha256'], transcript]))[:24]
+    else:
+        for preset_id, builtin_name, clone_id in BUILTIN_CLONE_PRESETS:
+            if preset_id == builtin_id:
+                name, identifier = builtin_name, clone_id
+                break
+        else:
+            raise DomainError('未知的内置音色')
+        if not transcript:
+            raise DomainError('内置音色需要参考逐字稿')
     speaker='clone:'+identifier
     preset='clone-'+identifier
     root=settings.zonos_voice_path

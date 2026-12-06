@@ -278,6 +278,24 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(OMNIVOICE_REVISION,
                          current["config"]["generation"]["inference_revision"])
 
+        # A same-revision task created before the new speech plan also needs a
+        # fresh snapshot; otherwise the new runtime rejects it as unknown.
+        with connect(self.settings) as db:
+            row = db.execute("SELECT config_json FROM jobs WHERE id=?", (retry,)).fetchone()
+            config = json.loads(row[0])
+            config["generation"].pop("speech_plan", None)
+            db.execute("UPDATE jobs SET state='failed',config_json=? WHERE id=?",
+                       (json.dumps(config), retry))
+        without_plan = self.worker.submit_local({
+            **self.task,
+            "id": "77777777-7777-4777-8777-777777777777",
+            "payload": {"request": request, "retry_of": "66666666-6666-4666-8666-666666666666"},
+        })
+        refreshed = self.worker.local_detail(without_plan)
+        self.assertTrue(refreshed["config"]["generation"].get("speech_plan"))
+        self.assertEqual(OMNIVOICE_REVISION,
+                         refreshed["config"]["generation"]["inference_revision"])
+
     def test_manual_retry_freezes_original_config_and_rejects_changed_text_or_voice(self):
         first=self.fail_one_segment()
         task={**self.task,'id':'22222222-2222-4222-8222-222222222222',
@@ -292,6 +310,26 @@ class AdapterTests(unittest.TestCase):
             **task['payload'],'request':{**task['payload']['request'],'voice_preset_version_id':'other-voice'}}}
         with self.assertRaisesRegex(DomainError,'沿用原任务'):
             self.worker.submit_local(changed)
+
+    def test_manual_retry_can_override_verification_without_changing_cached_audio_identity(self):
+        first = self.fail_one_segment()
+        original = self.worker.local_detail(first)
+        retry = self.worker.submit_local({
+            **self.task,
+            "id": "88888888-8888-4888-8888-888888888888",
+            "payload": {
+                **self.task["payload"], "retry_of": self.task["id"],
+                "skip_content_verification": True,
+            },
+        })
+        current = self.worker.local_detail(retry)
+        self.assertEqual(original["request"], current["request"])
+        self.assertEqual(original["variant_id"], current["variant_id"])
+        self.assertEqual(original["config"]["generation"].get("verification"),
+                         current["config"]["generation"].get("verification"))
+        self.assertEqual("manual-retry",
+                         current["config"]["generation"]["verification_override"])
+        self.assertGreater(current["counts"]["reused"], 0)
 
     def test_manual_retry_recovers_when_original_relay_job_never_reached_local_queue(self):
         request = {**self.task["payload"]["request"], "inline_chapters": [{"id": self.chapters[0]}]}

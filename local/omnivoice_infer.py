@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
+import sys
 
-import numpy as np
-import soundfile as sf
-import torch
-from transformers import HiggsAudioV2TokenizerModel
 
-from omnivoice import OmniVoice
+def resolve_device(requested, *, mps_available, cuda_available):
+    if requested == "auto":
+        return "mps" if mps_available else "cuda:0" if cuda_available else "cpu"
+    if requested.startswith("mps") and not mps_available:
+        return "cpu"
+    if requested.startswith("cuda") and not cuda_available:
+        return "cpu"
+    return requested
 
 
 def main():
@@ -18,15 +23,32 @@ def main():
     parser.add_argument("--ref-audio", required=True)
     parser.add_argument("--ref-text", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device", default="auto")
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--speed", type=float, default=1.0)
     args = parser.parse_args()
 
-    device = args.device
-    if device.startswith("cuda") and not torch.cuda.is_available():
-        device = "cpu"
-    dtype = torch.float32 if device == "cpu" else torch.float16
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    if sys.platform == "darwin":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+    import numpy as np
+    import soundfile as sf
+    import torch
+    from transformers import HiggsAudioV2TokenizerModel
+
+    from omnivoice import OmniVoice
+
+    device = resolve_device(
+        args.device,
+        mps_available=torch.backends.mps.is_available(),
+        cuda_available=torch.cuda.is_available(),
+    )
+    # Some Apple Silicon devices produce garbled audio with FP16/SDPA
+    # (k2-fsa/OmniVoice#172). Favor stability for offline previews.
+    is_mps = device.startswith("mps")
+    dtype = torch.float32 if device == "cpu" or is_mps else torch.float16
+    model_options = {"attn_implementation": "eager"} if is_mps else {}
     original_tokenizer_loader = HiggsAudioV2TokenizerModel.from_pretrained
 
     def load_tokenizer_without_remote_kernels(*args, **kwargs):
@@ -39,6 +61,7 @@ def main():
         device_map=device,
         dtype=dtype,
         use_kernels=False,
+        **model_options,
     )
     audio = model.generate(
         text=args.text,

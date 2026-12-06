@@ -1,8 +1,15 @@
 """Published ZONOS3 voice versions shared by Android and the workbench."""
 
-DEFAULT_CLONE_ID = "liluoshuoshuren-zonos3-v1"
-DEFAULT_VOICE_NAME = "利落说书人"
+DEFAULT_CLONE_ID = "xinpaishuoshuren-zonos3-v1"
+DEFAULT_VOICE_NAME = "新派说书人"
 DEFAULT_PRESET_ID = "clone-" + DEFAULT_CLONE_ID
+OMNIVOICE_DEFAULT_PRESET_ID = DEFAULT_PRESET_ID
+GANLIAN_PRESET_ID = "clone-upload-74aafeb754c30a3bdb9a0f0c"
+
+
+def default_preset_for(engine: str) -> str:
+    return OMNIVOICE_DEFAULT_PRESET_ID if engine == "omnivoice-0.2.1-cuda" else DEFAULT_PRESET_ID
+
 # Kept as a legacy identifier for old snapshots; it is no longer published
 # or returned by the capabilities endpoint.
 HAORAN_PRESET_ID = 'zonos3-haoran-v1'
@@ -15,6 +22,8 @@ BUILTIN_CLONE_PRESETS = (
     ("clone-shuoshuxiansheng-zonos3-v2", "说书先生", "shuoshuxiansheng-zonos3-v2"),
     ("clone-nianqingshuoshuren-zonos3-v2", "青年说书人", "nianqingshuoshuren-zonos3-v2"),
     ("clone-liluoshuoshuren-zonos3-v1", "利落说书人", "liluoshuoshuren-zonos3-v1"),
+    (GANLIAN_PRESET_ID, "干练说书人", "upload-74aafeb754c30a3bdb9a0f0c"),
+    (DEFAULT_PRESET_ID, DEFAULT_VOICE_NAME, DEFAULT_CLONE_ID),
 )
 BUILTIN_PRESET_IDS: set[str] = {
     *(preset_id for preset_id, _name, _clone_id in BUILTIN_CLONE_PRESETS),
@@ -26,14 +35,9 @@ NARRATOR_INSTRUCTION = (
 
 def available_voices(_settings):
     return [
-        dict(preset_id='clone-linchuan-zonos3-v1', speaker='clone:linchuan-zonos3-v1',
-             label='林川', description='中文男声 · 预置克隆', native_language='中文'),
-        dict(preset_id='clone-shuoshuxiansheng-zonos3-v2', speaker='clone:shuoshuxiansheng-zonos3-v2',
-             label='说书先生', description='中文男声 · 预置克隆', native_language='中文'),
-        dict(preset_id='clone-nianqingshuoshuren-zonos3-v2', speaker='clone:nianqingshuoshuren-zonos3-v2',
-             label='青年说书人', description='中文男声 · 预置克隆', native_language='中文'),
-        dict(preset_id='clone-liluoshuoshuren-zonos3-v1', speaker='clone:liluoshuoshuren-zonos3-v1',
-             label='利落说书人', description='中文男声 · 预置克隆', native_language='中文'),
+        dict(preset_id=preset_id, speaker='clone:' + clone_id, label=name,
+             description='中文男声 · 预置克隆', native_language='中文')
+        for preset_id, name, clone_id in BUILTIN_CLONE_PRESETS
     ]
 
 

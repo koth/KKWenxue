@@ -462,6 +462,200 @@ h1 > span {
   padding: 35px 38px;
   scrollbar-width: thin;
 }
+.voice-design {
+  flex: 1;
+  overflow: auto;
+  padding: 28px 34px 36px;
+  background: radial-gradient(ellipse at 70% 8%, #f2f4e9 0%, transparent 52%);
+}
+.voice-design-intro {
+  max-width: 660px;
+}
+.voice-design-intro h2 {
+  margin: 7px 0 7px;
+  color: #53614d;
+}
+.voice-design-intro > p:not(.eyebrow) {
+  max-width: 620px;
+  font-size: 11px;
+  line-height: 1.9;
+  color: #929987;
+}
+.voice-design-grid {
+  display: grid;
+  grid-template-columns: minmax(230px, 0.9fr) minmax(260px, 1.1fr);
+  gap: 24px;
+  margin-top: 22px;
+  align-items: start;
+}
+.voice-design-form,
+.voice-design-result {
+  border: 1px solid #e4e7da;
+  border-radius: 8px;
+  padding: 17px;
+  background: #fbfbf5cc;
+}
+.voice-design-result {
+  min-height: 320px;
+  background: #f7f8ef;
+}
+.design-field {
+  display: block;
+  font-size: 10px;
+  color: #7f8974;
+  margin-bottom: 13px;
+}
+.design-field small {
+  float: right;
+  color: #a8ad9c;
+  font-size: 9px;
+}
+.design-field input:not([type="range"]),
+.design-field textarea,
+.design-field select {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 7px;
+  border: 1px solid #e1e5d7;
+  border-radius: 5px;
+  background: #fffff9;
+  color: #626b5a;
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.65;
+}
+.design-field textarea {
+  resize: vertical;
+  min-height: 74px;
+}
+.design-field input:focus,
+.design-field textarea:focus,
+.design-field select:focus {
+  outline: 1px solid #a8b79a;
+}
+.design-field input[type="range"] {
+  display: block;
+  width: 100%;
+  margin-top: 9px;
+  accent-color: #718363;
+}
+.design-submit {
+  width: 100%;
+  margin-top: 2px;
+}
+.design-empty {
+  min-height: 280px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+  color: #9ea696;
+}
+.design-empty b {
+  font-family: Georgia, serif;
+  font-weight: 400;
+  font-size: 18px;
+  color: #69745f;
+}
+.design-empty span {
+  max-width: 200px;
+  font-size: 10px;
+  line-height: 1.7;
+}
+.design-result-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+.design-result-head h3 {
+  margin: 5px 0 6px;
+  color: #5c6c53;
+  font-family: Georgia, serif;
+  font-size: 19px;
+  font-weight: 400;
+}
+.design-result-head code {
+  color: #8c9784;
+  font-size: 9px;
+  word-break: break-all;
+}
+.voice-status {
+  border: 1px solid #d4deca;
+  border-radius: 12px;
+  padding: 4px 7px;
+  color: #708364;
+  font-size: 8px;
+}
+.voice-design-result audio {
+  width: 100%;
+  height: 34px;
+  margin-bottom: 17px;
+}
+.design-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 10px;
+}
+.design-options .design-field {
+  margin-bottom: 12px;
+}
+.design-post {
+  border-top: 1px solid #e2e6d9;
+  margin-top: 18px;
+  padding-top: 14px;
+  color: #7f8974;
+  font-size: 10px;
+}
+.design-post-title {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 11px;
+  color: #66755d;
+}
+.design-post-title span {
+  color: #a3aa98;
+  font-size: 9px;
+}
+.design-post label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 9px 0;
+}
+.design-post label select {
+  margin-left: auto;
+  border: 1px solid #e1e5d7;
+  border-radius: 4px;
+  background: #fffff9;
+  color: #66715d;
+  padding: 4px 5px;
+  font-size: 10px;
+}
+.design-post label input[type="range"] {
+  flex: 1;
+  accent-color: #718363;
+}
+.download-audio {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+  color: #718363;
+  font-size: 10px;
+}
+.design-message {
+  margin: 14px 0 0;
+  border-top: 1px solid #e2e6d9;
+  padding-top: 12px;
+  color: #7b896d;
+  font-size: 10px;
+  line-height: 1.7;
+}
 .reader h2 {
   font-family: "Songti SC", SimSun, serif;
   font-size: 24px;
@@ -638,6 +832,30 @@ h1 > span {
 }
 .settings .panel-heading {
   margin-bottom: 19px;
+}
+.design-side {
+  color: #8c9582;
+  font-size: 10px;
+  line-height: 1.9;
+}
+.design-side h3 {
+  margin: 26px 0 8px;
+  font-family: Georgia, serif;
+  font-size: 20px;
+  font-weight: 400;
+  color: #5d6b54;
+}
+.design-side p {
+  margin: 0 0 13px;
+}
+.design-side-rule {
+  height: 1px;
+  background: #e3e7da;
+  margin: 21px 0 14px;
+}
+.design-side > small {
+  color: #a4ab9a;
+  font-size: 9px;
 }
 .field-label {
   font-size: 10px;
@@ -1134,6 +1352,12 @@ footer {
   .novel-text {
     font-size: 17px;
   }
+  .voice-design {
+    padding: 25px;
+  }
+  .voice-design-grid {
+    grid-template-columns: 1fr;
+  }
   .job-progress {
     width: 130px;
   }
@@ -1240,6 +1464,20 @@ footer {
   }
   .reader-body {
     padding: 24px;
+  }
+  .voice-design {
+    padding: 22px 18px 28px;
+  }
+  .voice-design-grid {
+    gap: 14px;
+  }
+  .voice-design-form,
+  .voice-design-result {
+    padding: 14px;
+  }
+  .design-options {
+    grid-template-columns: 1fr;
+    gap: 0;
   }
   .reader-toolbar {
     padding: 0 20px;
