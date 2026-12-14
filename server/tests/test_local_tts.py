@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -20,6 +21,10 @@ class LocalTtsManifestTests(unittest.TestCase):
             (settings.zonos_model_path / "backbone-ptq.gguf").write_bytes(b"backbone")
             (settings.zonos_model_path / "zac-keep2.gguf").write_bytes(b"decoder")
             install_test_voice(settings)
+            registry = settings.zonos_voice_path / "voices.json"
+            published = json.loads(registry.read_text())
+            published["voices"].append(dict(published["voices"][-1], speaker="clone:nianqingshuoshuren-zonos3-v2"))
+            registry.write_text(json.dumps(published))
             client = TestClient(create_app(settings), headers={"X-Service-Token": settings.token_file.read_text()})
 
             response = client.get("/api/v1/local-tts/manifest")
@@ -29,7 +34,11 @@ class LocalTtsManifestTests(unittest.TestCase):
             names = {item["name"] for item in manifest["files"]}
             self.assertIn("backbone-ptq.gguf", names)
             self.assertIn("zac-keep2.gguf", names)
-            self.assertEqual(2, len([name for name in names if name.startswith("voice:")]))
+            self.assertEqual(
+                {"voice:clone-linchuan-zonos3-v1", "voice:clone-xinpaishuoshuren-zonos3-v1",
+                 "voice:clone-liluoshuoshuren-zonos3-v2", "voice:clone-nianqingshuoshuren-zonos3-v3"},
+                {name for name in names if name.startswith("voice:")},
+            )
             for item in manifest["files"]:
                 self.assertEqual(item["bytes"], len(client.get("/api/v1/local-tts/files/" + item["path"]).content))
 

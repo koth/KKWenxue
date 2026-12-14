@@ -1,3 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:usesCleartextTraffic="true" />
+    <application android:usesCleartextTraffic="true">
+        <!-- Isolate Compose instrumentation fixtures from the startup and voice setup dialogs. -->
+        <activity android:name="androidx.activity.ComponentActivity" android:exported="false" />
+    </application>
 </manifest>

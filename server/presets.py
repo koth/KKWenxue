@@ -8,7 +8,7 @@ from .catalog import DomainError
 from .config import (ENGINE, MODEL, REVISION, NORMALIZATION, SEGMENTATION,
                      OMNIVOICE_ENGINE, OMNIVOICE_MODEL, OMNIVOICE_REVISION)
 from .db import encoded
-from .voices import available_voices, NARRATOR_INSTRUCTION, default_preset_for, is_clone_speaker
+from .voices import REPLACED_PRESETS, available_voices, NARRATOR_INSTRUCTION, default_preset_for, is_clone_speaker
 from .zonos_runtime import SPEECH_PLAN, VERIFICATION, INFERENCE_REVISION
 from .zonos_voices import voice_manifest
 from .narration import VERSION as NARRATION_VERSION
@@ -95,6 +95,7 @@ def create_preset(db, settings, name, speaker, instruct, export):
 
 
 def snapshot(db, settings, preset_id, export, engine=None):
+    preset_id = REPLACED_PRESETS.get(preset_id, preset_id)
     row=db.execute('SELECT * FROM presets WHERE id=?',(preset_id,)).fetchone()
     if not row:
         raise DomainError('预设版本不存在',details={'field':'voice_preset_version_id'})

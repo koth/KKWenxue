@@ -5,9 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/jetson/workspace/shanye-tts-service/app
-EnvironmentFile=/home/jetson/workspace/shanye-tts-service/service.env
-ExecStart=/home/jetson/workspace/shanye-tts-service/.api-venv/bin/python -m server.remote_worker
+WorkingDirectory=/home/nvidia/workspace/shanye-tts-service/app
+EnvironmentFile=/home/nvidia/workspace/shanye-tts-service/service.env
+ExecStart=/home/nvidia/workspace/shanye-tts-service/.api-venv/bin/python -m server.remote_worker
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=infinity

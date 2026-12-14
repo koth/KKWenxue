@@ -44,6 +44,10 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
             db.execSQL("UPDATE books SET catalog_book_id=remote_book_id WHERE catalog_book_id IS NULL")
         }
         if (oldVersion < 12) migrateSourceScopedChapterCache(db)
+        if (oldVersion < 13) {
+            addColumnIfMissing(db, "book_revisions", "binding_key TEXT")
+            addColumnIfMissing(db, "revision_chapters", "body_sha256 TEXT")
+        }
     }
 
     fun save(book: Book, expectedRevision: String? = null, job: OnlineSyncJob? = null) {
@@ -64,6 +68,11 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
                 ).use { rows -> if (rows.moveToFirst()) rows.getString(0) else null }
             } else null
             val previousBook = if (previous != null) load(book.id).firstOrNull() else null
+            if (job != null) {
+                check(previousBook?.catalogBookId == book.catalogBookId &&
+                    (previousBook?.catalogSourceKey ?: onlineSource(book.id)?.takeUnless { it == "catalog" } ?: "suduguu") ==
+                    (book.catalogSourceKey ?: "suduguu")) { "书源已切换，请重新检查更新" }
+            }
             val previousChapters = if (previousBook != null && previous != book.activeRevision) previousBook.chapters else emptyList()
             if (book.catalogBookId != null && previousBook != null) {
                 val next = book.chapters.associateBy { it.id }
@@ -100,6 +109,9 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
                     put("sync_state", if (job == null) "idle" else "completed")
                     put("rollback_hold", 0)
                     putNull("last_error")
+                    putNull("latest_title")
+                    put("latest_count", 0)
+                    if (previousBook?.catalogSourceKey != book.catalogSourceKey) put("last_checked_at", 0)
                 }
                 if (db.update("online_bindings", values, "book_id=?", arrayOf(book.id)) == 0) {
                     values.put("book_id", book.id)
@@ -114,13 +126,14 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
                     if (!exists) {
                         val revisionId = db.insertOrThrow("book_revisions", null, ContentValues().apply {
                             put("book_id", book.id); put("revision", previous)
+                            put("binding_key", "${previousBook?.catalogBookId}:${previousBook?.remoteSource ?: "suduguu"}")
                             put("created_at", System.currentTimeMillis())
                         })
                         previousChapters.forEachIndexed { index, chapter ->
                             db.insertOrThrow("revision_chapters", null, ContentValues().apply {
                                 put("revision_row_id", revisionId)
                                 put("chapter_id", chapter.id); put("chapter_index", index)
-                                put("title", chapter.title); put("body", chapter.body)
+                                put("title", chapter.title); put("body", chapter.body); put("body_sha256", chapter.bodySha256)
                             })
                         }
                     }
@@ -154,13 +167,20 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val current = load(previous.id).firstOrNull()
-            val result = if (current != null && !current.hasSameChapterManifest(previous)) {
+            val current = load(previous.id).firstOrNull() ?: error("这本书已从书架移除")
+            val result = if (!current.hasSameChapterManifest(previous) || refreshed.hasSameChapterManifest(current)) {
                 current
-            } else if (refreshed.hasSameChapterManifest(current ?: previous)) {
-                current ?: previous
             } else {
-                refreshed.also { save(it) }
+                // Reader and prefetch requests also recover from stale revisions.
+                // They must not undo a shelf decision while resolving a chapter.
+                val target = requireNotNull(refreshed.activeRevision)
+                check(!rollbackHeld(current.id) || current.remoteLatestVersion != target) {
+                    "此目录已回滚，如需重新更新请前往书架"
+                }
+                check(syncJob(current, target)?.state !in setOf("cancelled", "needs_confirmation", "postponed")) {
+                    "请先在书架确认目录更新"
+                }
+                refreshed.also { save(it, current.activeRevision) }
             }
             db.setTransactionSuccessful()
             return result
@@ -252,41 +272,45 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
         return online.copy(legacyBookId = legacyId, cover = old.cover).also(::save)
     }
 
+    // Never restore references from a different source under the current binding.
+    // Old snapshots can be attributed only when their revision embeds the source.
+    private fun rollbackRevision(bookId: String): Pair<Long, String>? = readableDatabase.rawQuery(
+        """SELECT r.rowid,r.revision FROM book_revisions r JOIN online_bindings b ON b.book_id=r.book_id
+           WHERE r.book_id=? AND r.revision<>b.active_revision AND (
+               r.binding_key=b.remote_book_id||':'||b.source OR
+               (r.binding_key IS NULL AND instr(r.revision,'catalog-source-v1:'||b.remote_book_id||':'||b.source||':')=1))
+           ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1""",
+        arrayOf(bookId)
+    ).use { rows -> if (rows.moveToFirst()) rows.getLong(0) to rows.getString(1) else null }
+
     fun rollback(bookId: String): Book? {
         val db = writableDatabase
         db.beginTransaction()
         return try {
             val current = load(bookId).firstOrNull() ?: return null
-            val revision = db.rawQuery(
-                "SELECT rowid,revision FROM book_revisions WHERE book_id=? AND revision<>? ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                arrayOf(bookId, current.activeRevision ?: return null)
-            ).use { rows -> if (rows.moveToFirst()) rows.getLong(0) to rows.getString(1) else null }
-                ?: return null
+            val revision = rollbackRevision(bookId) ?: return null
             val chapters = mutableListOf<Chapter>()
             db.rawQuery(
-                "SELECT chapter_id,title,body FROM revision_chapters WHERE revision_row_id=? ORDER BY chapter_index",
+                "SELECT chapter_id,title,body,body_sha256 FROM revision_chapters WHERE revision_row_id=? ORDER BY chapter_index",
                 arrayOf(revision.first.toString())
-            ).use { rows -> while (rows.moveToNext()) chapters += Chapter(rows.getString(0), rows.getString(1), rows.getString(2)) }
+            ).use { rows -> while (rows.moveToNext()) chapters += Chapter(rows.getString(0), rows.getString(1), rows.getString(2), rows.getString(3)) }
             if (chapters.isEmpty()) return null
             db.delete("chapters", "book_id=?", arrayOf(bookId))
             chapters.forEachIndexed { index, chapter ->
                 db.insertOrThrow("chapters", null, ContentValues().apply {
                     put("id", chapter.id); put("book_id", bookId); put("chapter_index", index)
-                    put("title", chapter.title); put("body", chapter.body)
+                    put("title", chapter.title); put("body", chapter.body); put("body_sha256", chapter.bodySha256)
                 })
             }
-            val subtitle = "${chapters.size} 章 · 在线同步"
+            val subtitle = "${chapters.size} 章 · 在线目录"
             db.execSQL("UPDATE books SET active_revision=?,subtitle=? WHERE id=?", arrayOf(revision.second, subtitle, bookId))
-            db.execSQL("UPDATE online_bindings SET active_revision=?,sync_state='rolled_back',rollback_hold=1 WHERE book_id=?", arrayOf(revision.second, bookId))
+            db.execSQL("UPDATE online_bindings SET active_revision=?,sync_state='rolled_back',rollback_hold=1,last_error=NULL,latest_title=NULL,latest_count=0 WHERE book_id=?", arrayOf(revision.second, bookId))
             db.setTransactionSuccessful()
             current.copy(chapters = chapters, activeRevision = revision.second, subtitle = subtitle)
         } finally { db.endTransaction() }
     }
 
-    fun hasRollback(bookId: String): Boolean = readableDatabase.rawQuery(
-        "SELECT 1 FROM book_revisions r JOIN books b ON b.id=r.book_id WHERE r.book_id=? AND r.revision<>b.active_revision LIMIT 1",
-        arrayOf(bookId)
-    ).use { it.moveToFirst() }
+    fun hasRollback(bookId: String): Boolean = rollbackRevision(bookId) != null
 
     internal fun recordSyncJob(job: OnlineSyncJob) = writeSyncJob(writableDatabase, job)
 
@@ -323,11 +347,19 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
         "SELECT rollback_hold FROM online_bindings WHERE book_id=?", arrayOf(bookId)
     ).use { it.moveToFirst() && it.getInt(0) != 0 }
 
-    internal fun markOnlineStatus(bookId: String, status: OnlineSyncStatus) {
-        writableDatabase.update("online_bindings", ContentValues().apply {
+    internal fun markOnlineStatus(bookId: String, status: OnlineSyncStatus, expected: Book? = null): Boolean {
+        var where = "book_id=?"
+        val args = mutableListOf(bookId)
+        if (expected != null) {
+            where += " AND active_revision=? AND remote_book_id=?"
+            args += expected.activeRevision.orEmpty()
+            args += expected.catalogBookId.toString()
+            expected.catalogSourceKey?.let { where += " AND source=?"; args += it }
+        }
+        return writableDatabase.update("online_bindings", ContentValues().apply {
             put("last_checked_at", status.checkedAt); put("sync_state", status.state); put("last_error", status.message)
             put("latest_title", status.latestTitle); put("latest_count", status.latestCount)
-        }, "book_id=?", arrayOf(bookId))
+        }, where, args.toTypedArray()) == 1
     }
 
     private fun trimRevisions(db: SQLiteDatabase, bookId: String) {
@@ -346,8 +378,8 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
 
     private fun createSyncTables(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS online_bindings (book_id TEXT PRIMARY KEY, source TEXT NOT NULL, remote_book_id INTEGER NOT NULL, remote_latest_chapter_id INTEGER NOT NULL DEFAULT 0, active_revision TEXT, last_checked_at INTEGER NOT NULL DEFAULT 0, last_sync_at INTEGER NOT NULL DEFAULT 0, sync_state TEXT NOT NULL DEFAULT 'idle', last_error TEXT, latest_title TEXT, latest_count INTEGER NOT NULL DEFAULT 0, rollback_hold INTEGER NOT NULL DEFAULT 0)")
-        db.execSQL("CREATE TABLE IF NOT EXISTS book_revisions (book_id TEXT NOT NULL, revision TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(book_id, revision))")
-        db.execSQL("CREATE TABLE IF NOT EXISTS revision_chapters (revision_row_id INTEGER NOT NULL, chapter_id TEXT NOT NULL, chapter_index INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(revision_row_id, chapter_id))")
+        db.execSQL("CREATE TABLE IF NOT EXISTS book_revisions (book_id TEXT NOT NULL, revision TEXT NOT NULL, created_at INTEGER NOT NULL, binding_key TEXT, PRIMARY KEY(book_id, revision))")
+        db.execSQL("CREATE TABLE IF NOT EXISTS revision_chapters (revision_row_id INTEGER NOT NULL, chapter_id TEXT NOT NULL, chapter_index INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, body_sha256 TEXT, PRIMARY KEY(revision_row_id, chapter_id))")
         db.execSQL("CREATE TABLE IF NOT EXISTS sync_jobs (job_key TEXT PRIMARY KEY, book_id TEXT NOT NULL, from_revision TEXT, to_revision TEXT, state TEXT NOT NULL, updated_at INTEGER NOT NULL, error TEXT, task_id TEXT)")
         db.execSQL("CREATE INDEX IF NOT EXISTS sync_jobs_book ON sync_jobs(book_id, updated_at)")
         createChapterCacheTable(db)
@@ -494,6 +526,6 @@ class BookDatabase(private val context: Context, name: String = NAME) : SQLiteOp
 
     companion object {
         private const val NAME = "shanye.db"
-        private const val VERSION = 12
+        private const val VERSION = 13
     }
 }

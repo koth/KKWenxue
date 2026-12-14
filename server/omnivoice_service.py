@@ -31,19 +31,22 @@ def load_model(args):
     device = args.device
     if device.startswith("cuda") and not torch.cuda.is_available():
         device = "cpu"
-    dtype = torch.float32 if device == "cpu" else torch.float16
+    is_mps = device.startswith("mps")
+    dtype = torch.float32 if device == "cpu" or is_mps else torch.float16
     torch.set_float32_matmul_precision("high")
     if device.startswith("cuda"):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
+    # FP16/SDPA on Apple Silicon can corrupt decoded speech.
     model = OmniVoice.from_pretrained(
         args.model,
         device_map=device,
         dtype=dtype,
         use_kernels=False,
+        **({"attn_implementation": "eager"} if is_mps else {}),
     )
     flashinfer = False
-    if args.flashinfer == "1" and device.startswith("cuda"):
+    if getattr(args, "flashinfer", "0") == "1" and device.startswith("cuda"):
         try:
             from omnivoice.models.omnivoice_flashinfer import apply_flashinfer
 
@@ -62,13 +65,15 @@ def load_model(args):
     return model, device, flashinfer
 
 
-def generate(model, request, prompt_cache):
+def generate_clips(model, texts, *, ref_audio, ref_text, speed, steps, seed, prompt_cache,
+                   speeds=None, preserve_batch=False):
+    """Decode ordered, untrimmed clips for either the local or resident model."""
     import numpy as np
     import torch
     from omnivoice.utils.text import add_punctuation
 
-    ref_audio = str(Path(request["ref_audio"]).resolve())
-    ref_text = (request.get("ref_text") or "").strip()
+    ref_audio = str(Path(ref_audio).resolve())
+    ref_text = (ref_text or "").strip()
     if not ref_text:
         # Without a transcript the model falls back to estimating duration from
         # an unrelated English sentence, so the target length has nothing to do
@@ -90,33 +95,51 @@ def generate(model, request, prompt_cache):
     if str(model.device).startswith("cuda"):
         # Release reference-encoding workspaces before iterative decoding.
         torch.cuda.empty_cache()
-    texts = request["texts"]
-    speeds = request.get("speeds") or [request.get("speed", 1.0)] * len(texts)
-    if request.get("seed") is not None:
-        torch.manual_seed(int(request["seed"]))
+    if seed is not None:
+        torch.manual_seed(int(seed))
         if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(int(request["seed"]))
-    outputs = model.generate(
-        text=texts,
-        voice_clone_prompt=prompt,
-        speed=speeds,
-        num_step=int(request.get("steps", 16)),
-        # The library default removes every silence longer than 500 ms and
-        # keeps only 100 ms at each edge at a -50 dBFS threshold, which cuts
-        # quiet trailing syllables. Edge handling belongs to the server, which
-        # trims and fades whole clips without inspecting the waveform.
-        postprocess_output=False,
-        pad_duration=0.0,
-        fade_duration=0.0,
+            torch.cuda.manual_seed_all(int(seed))
+    speeds = speeds or [speed] * len(texts)
+    # Punctuation-dense passages can contain dozens of clips. Limit the peak
+    # decoder allocation while retaining the old batch shape for frozen jobs.
+    batch_size = max(1, len(texts)) if preserve_batch else 8
+    clips = []
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start:start + batch_size]
+        # Clause lengths vary almost every call. Searching convolution kernels for
+        # each new waveform length takes longer than decoding the waveform itself.
+        # Keep the original cuDNN settings for reference encoding.
+        tune = str(model.device).startswith("cuda") and torch.backends.cudnn.benchmark
+        if tune:
+            torch.backends.cudnn.benchmark = False
+        try:
+            outputs = model.generate(
+                text=batch, voice_clone_prompt=prompt, speed=speeds[start:start + batch_size],
+                num_step=int(steps), postprocess_output=False, pad_duration=0.0, fade_duration=0.0,
+            )
+        finally:
+            if tune:
+                torch.backends.cudnn.benchmark = True
+        if len(outputs) != len(batch):
+            raise RuntimeError("OmniVoice 返回数量与请求不一致")
+        for audio in outputs:
+            samples = np.asarray(audio, dtype=np.float32)
+            if samples.ndim != 1 or samples.size == 0 or not np.isfinite(samples).all():
+                raise RuntimeError("OmniVoice 返回了无效音频")
+            clips.append(soften_edges(samples, model.sampling_rate))
+    return clips, prompt_cache_hit
+
+
+def generate(model, request, prompt_cache):
+    import numpy as np
+
+    clips, prompt_cache_hit = generate_clips(
+        model, request["texts"], ref_audio=request["ref_audio"], ref_text=request.get("ref_text"),
+        speed=request.get("speed", 1.0), speeds=request.get("speeds"), steps=request.get("steps", 16),
+        seed=request.get("seed"), prompt_cache=prompt_cache, preserve_batch=request.get("preserve_batch", False),
     )
-    if len(outputs) != len(texts):
-        raise RuntimeError("OmniVoice 返回数量与请求不一致")
     files = []
-    for index, audio in enumerate(outputs):
-        samples = np.asarray(audio, dtype=np.float32)
-        if samples.ndim != 1 or samples.size == 0 or not np.isfinite(samples).all():
-            raise RuntimeError("OmniVoice 返回了无效音频")
-        samples = soften_edges(samples, model.sampling_rate)
+    for index, samples in enumerate(clips):
         path = Path(request["outputs"][index])
         path.parent.mkdir(parents=True, exist_ok=True)
         np.save(path, samples, allow_pickle=False)

@@ -3,17 +3,17 @@ import argparse
 import json
 from pathlib import Path
 
-from .launcher import DEFAULT_DOWNLOADS,Transport
+from .launcher import DEFAULT_DOWNLOADS, DEFAULT_REMOTE_STATE, DEFAULT_TTS_HOST, Transport
 from .library import LocalLibrary
 from .server_library import ServerLibrary
 
 
 def main():
     parser=argparse.ArgumentParser(description="从合成服务器拉取已有原文到本地书库")
-    parser.add_argument("--host",default="jetson@192.168.3.33")
+    parser.add_argument("--host",default=DEFAULT_TTS_HOST)
     parser.add_argument("--tunnel-port",type=int,default=17860)
     parser.add_argument("--remote-port",type=int,default=17860)
-    parser.add_argument("--remote-state",default="/home/jetson/.local/share/shanye-tts")
+    parser.add_argument("--remote-state",default=DEFAULT_REMOTE_STATE)
     parser.add_argument("--token-file",type=Path)
     parser.add_argument("--direct",action="store_true")
     parser.add_argument("--output",type=Path,default=DEFAULT_DOWNLOADS)
@@ -22,7 +22,7 @@ def main():
     args=parser.parse_args()
     transport=Transport(args.host,args.tunnel_port,args.remote_port,args.remote_state,args.token_file,args.direct)
     try:
-        transport.start()
+        transport.start(background=False)
         remote=ServerLibrary(transport)
         if args.book_id:
             path=LocalLibrary.initialize_downloads(args.output)

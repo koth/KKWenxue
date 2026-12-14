@@ -6,7 +6,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 mod delivery;
+mod retention;
 use delivery::{
     claim_transfer, complete_task, request_transfer, transfer_fail, transfer_heartbeat,
     DirectResult,
@@ -226,6 +227,7 @@ fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     delivery::migrate(conn)?;
+    retention::migrate(conn)?;
     Ok(())
 }
 fn decode_task(r: &rusqlite::Row<'_>, include_payload: bool) -> rusqlite::Result<TaskResponse> {
@@ -395,16 +397,24 @@ async fn create_task(
         params![id, body.kind.trim(), payload, body.dedupe_key, priority, max_attempts, now(), now(), metadata],
     ).map_err(db_error)?;
     if inserted == 0 {
-        let (old_id, old_payload, old_priority): (String, String, i64) = db
+        let (old_id, old_payload, old_priority, original_hash): (
+            String,
+            String,
+            i64,
+            Option<String>,
+        ) = db
             .query_row(
-                "SELECT id,payload_json,priority FROM tasks WHERE dedupe_key=?",
+                "SELECT id,payload_json,priority,payload_sha256 FROM tasks WHERE dedupe_key=?",
                 [body.dedupe_key.as_deref().unwrap_or("")],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(db_error)?;
         let previous = row_response(&db, &old_id)?;
         if previous.kind != body.kind.trim()
-            || old_payload != payload
+            || match original_hash {
+                Some(hash) => hash != hex::encode(Sha256::digest(payload.as_bytes())),
+                None => old_payload != payload,
+            }
             || old_priority != priority
             || previous.max_attempts != max_attempts
             || previous.metadata != metadata_value
@@ -781,7 +791,7 @@ async fn upload_result(
     let updated = db.execute(
         "UPDATE tasks SET state='completed',worker_id=NULL,lease_until=NULL,lease_token=NULL,
          result_filename=?,result_path=?,result_sha256=?,result_bytes=?,result_content_type=?,result_expires_at=?,updated_at=?,
-         transfer_state='ready',transfer_lease_token=NULL,transfer_lease_until=NULL,transfer_error=NULL
+         transfer_state='ready',cache_served_at=NULL,transfer_lease_token=NULL,transfer_lease_until=NULL,transfer_error=NULL
          WHERE id=?",
         params![filename, target.to_string_lossy(), sha, bytes as i64, content_type, now()+state.result_ttl_secs,
                 now(), id],
@@ -814,7 +824,7 @@ async fn download_result(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     auth(&headers, &state)?;
-    let (path, info) = {
+    let (mut reader, info) = {
         let db = state.db.lock().unwrap();
         let task = row_response(&db, &id)?;
         let info = task
@@ -828,17 +838,18 @@ async fn download_result(
                 r.get(0)
             })
             .map_err(db_error)?;
+        let path = path.ok_or_else(|| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "结果在合成节点，请先使用直连或申请中转".into(),
+            )
+        })?;
         (
-            path.ok_or_else(|| {
-                ApiError(
-                    StatusCode::CONFLICT,
-                    "结果在合成节点，请先使用直连或申请中转".into(),
-                )
-            })?,
+            retention::Reader::begin(&db, &state, path).map_err(db_error)?,
             info,
         )
     };
-    let mut file = fs::File::open(path)
+    let mut file = fs::File::open(&reader.path)
         .await
         .map_err(|_| ApiError(StatusCode::GONE, "结果文件不可用".into()))?;
     let etag = format!("\"{}\"", info.sha256);
@@ -885,7 +896,16 @@ async fn download_result(
         .await
         .map_err(io_error)?;
     let length = if total == 0 { 0 } else { end - start + 1 };
-    let mut response = Body::from_stream(ReaderStream::new(file.take(length))).into_response();
+    // Only a full response or an ETag-verified resume through EOF is a cache hint.
+    let through_end = end + 1 == total
+        && (start == 0
+            || headers
+                .get(header::IF_RANGE)
+                .is_some_and(|v| v == etag.as_str()));
+    let stream = ReaderStream::new(file.take(length)).inspect_ok(move |chunk| {
+        reader.record(chunk.len() as u64, length, through_end);
+    });
+    let mut response = Body::from_stream(stream).into_response();
     if partial {
         *response.status_mut() = StatusCode::PARTIAL_CONTENT;
         response.headers_mut().insert(
@@ -918,33 +938,7 @@ async fn download_result(
     Ok(response)
 }
 async fn cleanup(state: &AppState) {
-    let rows: Vec<(String, String)> = {
-        let db = state.db.lock().unwrap();
-        let mut stmt = match db.prepare("SELECT id,result_path FROM tasks WHERE state='completed' AND result_expires_at<=? AND result_path IS NOT NULL") {
-            Ok(s) => s, Err(e) => { eprintln!("cleanup query: {e}"); return; }
-        };
-        let rows = match stmt.query_map([now()], |r| Ok((r.get(0)?, r.get(1)?))) {
-            Ok(rows) => rows,
-            Err(e) => {
-                eprintln!("cleanup query: {e}");
-                return;
-            }
-        };
-        rows.filter_map(Result::ok).collect()
-    };
-    for (id, path) in rows {
-        match fs::remove_file(&path).await {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => {
-                eprintln!("cleanup file: {e}");
-                continue;
-            }
-        }
-        let _ = fs::remove_dir(state.temp_dir.join(&id)).await;
-        let db = state.db.lock().unwrap();
-        let _ = db.execute("UPDATE tasks SET result_path=NULL,result_filename=NULL,result_sha256=NULL,result_bytes=NULL,result_content_type=NULL WHERE id=? AND result_path=?", params![id, path]);
-    }
+    retention::sweep(state).await;
     // A process crash can bypass Tempfile::drop or interrupt rename + DB commit.
     // Reap old, unreferenced files only in task folders without an active lease.
     let Ok(mut folders) = fs::read_dir(&state.temp_dir).await else {
@@ -952,15 +946,14 @@ async fn cleanup(state: &AppState) {
     };
     while let Ok(Some(folder)) = folders.next_entry().await {
         let id = folder.file_name().to_string_lossy().to_string();
-        if Uuid::parse_str(&id).is_err() {
+        if Uuid::parse_str(&id).is_err() || !folder.file_type().await.is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let (active, retained): (bool, Option<String>) =
-            {
-                let db = state.db.lock().unwrap();
-                match db.query_row(
-                "SELECT state='running' AND lease_until>?,result_path FROM tasks WHERE id=?",
-                params![now(), id],
+        let (active, retained): (bool, Option<String>) = {
+            let db = state.db.lock().unwrap();
+            match db.query_row(
+                "SELECT coalesce(lease_until,0)>? OR coalesce(transfer_lease_until,0)>?,result_path FROM tasks WHERE id=?",
+                params![now(), now(), id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional() {
@@ -968,7 +961,7 @@ async fn cleanup(state: &AppState) {
                 Ok(None) => (false, None),
                 Err(e) => { eprintln!("cleanup owner query: {e}"); continue; }
             }
-            };
+        };
         if active {
             continue;
         }

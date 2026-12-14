@@ -13,52 +13,11 @@ import time
 
 import numpy as np
 
-from tts.common import file_digest, has_spoken_content
-from tts.audio import quiet_edge
+from tts.common import file_digest
 from .config import OMNIVOICE_ENGINE, OMNIVOICE_REVISION
-from .text_normalization import normalize_tts_text
+from .omnivoice_narration import COMMA_PLANS, OMNIVOICE_SPEECH_PLAN, SUPPORTED_PLANS, join_clips, narration_fragments
 from .speech_verify import SpeechVerifier
-from .zonos_runtime import bounded_generation_texts, content_report, generation_seed
-
-# Inference-only splitting, exactly as ZONOS3 does: the catalogue keeps its
-# 160-character source segments for stable IDs and Android UTF-16 anchors, but
-# OmniVoice is far more reliable on short complete clauses. The library's own
-# chunking only triggers above 30s of estimated audio, which these segments
-# never reach, so it is inert here.
-OMNIVOICE_SPEECH_PLAN = "omnivoice-bounded96-v1"
-GENERATION_MAX_CHARS = 96
-
-# A clause join sits on the punctuation that bounded_generation_texts cut at,
-# so the gap belongs to that mark rather than to a fixed constant. These follow
-# the pause lengths the ZONOS3 plan already publishes; only the difference to
-# the silence the model already produced is inserted.
-JOIN_PAUSE_MS = {
-    "，,﹐、､﹑": 250,
-    "；;﹔": 400,
-    "：:﹕": 300,
-    "。｡": 500,
-    "！!﹗": 500,
-    "？?﹖": 500,
-    "…⋯": 500,
-}
-# Cut points that fell on a space or the hard character limit carry no
-# punctuation of their own; treat them as the weakest possible boundary.
-DEFAULT_JOIN_PAUSE_MS = 120
-
-
-def join_pause_ms(text):
-    """Pause owed at a clause join, taken from the punctuation it was cut at."""
-    tail = text.rstrip()
-    while tail and tail[-1] in "”’」』》〉）)]}】〕":
-        tail = tail[:-1]
-    if not tail:
-        return DEFAULT_JOIN_PAUSE_MS
-    mark = tail[-1]
-    for group, pause in JOIN_PAUSE_MS.items():
-        if mark in group:
-            return pause
-    return DEFAULT_JOIN_PAUSE_MS
-
+from .zonos_runtime import content_report, generation_seed
 
 SERVICE_SCRIPT = Path(__file__).with_name("omnivoice_service.py")
 
@@ -211,7 +170,8 @@ class OmniVoiceEngine:
     def generate(self, rows, config):
         if config.get("engine") != OMNIVOICE_ENGINE or config.get("inference_revision") != OMNIVOICE_REVISION:
             raise RuntimeError("旧合成配置已停用，请使用当前 OmniVoice 服务端引擎创建任务")
-        if config.get("speech_plan") != OMNIVOICE_SPEECH_PLAN:
+        speech_plan = config.get("speech_plan")
+        if speech_plan not in SUPPORTED_PLANS:
             raise RuntimeError("未知的 OmniVoice 朗读策略")
         if not config.get("ref_audio_path") or not config.get("ref_audio_sha256"):
             raise RuntimeError("OmniVoice 任务缺少参考音频")
@@ -226,19 +186,11 @@ class OmniVoiceEngine:
         results = [None] * len(rows)
         # One source segment becomes several short clauses, all sent in a single
         # resident request so the service still batches across them.
-        plan = []
-        for row in rows:
-            if not has_spoken_content(row["spoken_text"]):
-                plan.append(None)
-                continue
-            native = normalize_tts_text(row["spoken_text"])
-            plan.append(bounded_generation_texts(native, GENERATION_MAX_CHARS))
+        plan = [narration_fragments(row["spoken_text"], speech_plan) for row in rows]
         seed = generation_seed(rows[0], config) if rows else 0
         for start in range(0, len(rows), max(1, self.settings.omnivoice_batch_size)):
             batch_rows = rows[start:start + max(1, self.settings.omnivoice_batch_size)]
             batch_plan = plan[start:start + len(batch_rows)]
-            # Flatten to a single request: the resident service batches across
-            # clauses, which is the whole point of splitting at 96 characters.
             requests = [
                 (index, position, text)
                 for index, fragments in enumerate(batch_plan)
@@ -264,6 +216,7 @@ class OmniVoiceEngine:
                     "speed": speed,
                     "steps": self.settings.omnivoice_steps,
                     "seed": seed,
+                    "preserve_batch": speech_plan not in COMMA_PLANS,
                     "outputs": output_paths,
                 })
                 elapsed = (time.monotonic() - began) / len(requests)
@@ -305,7 +258,7 @@ class OmniVoiceEngine:
             "seed": seed,
             "engine": OMNIVOICE_ENGINE,
             "inference_revision": OMNIVOICE_REVISION,
-            "speech_plan": OMNIVOICE_SPEECH_PLAN,
+            "speech_plan": config["speech_plan"],
             "reference_cache_hit": response.get("prompt_cache_hit", False),
             "steps": self.settings.omnivoice_steps,
             "batch_size": len(fragments),
@@ -316,26 +269,7 @@ class OmniVoiceEngine:
             "state": "completed",
         }
         self.last_execution[row["id"]] = execution
-        arrays = []
-        for position, text in enumerate(fragments):
-            if position:
-                # The model already renders its own trailing silence for the
-                # punctuation it was given, so only the shortfall against the
-                # pause that mark deserves is inserted.
-                target = join_pause_ms(fragments[position - 1])
-                existing = quiet_edge(clips[position - 1], 24000, tail=True)
-                insert = max(0, round(target * 24) - existing)
-                if insert:
-                    arrays.append(np.zeros(insert, dtype=np.float32))
-                execution["joins"].append(dict(
-                    after_part=position - 1,
-                    reason=fragments[position - 1].rstrip()[-1:] or "space",
-                    target_ms=target,
-                    existing_ms=round(existing * 1000 / 24000),
-                    inserted_ms=round(insert * 1000 / 24000),
-                ))
-            arrays.append(clips[position])
-        samples = np.concatenate(arrays)
+        samples, execution["joins"] = join_clips(fragments, clips, config["speech_plan"])
         if config.get("verification_override"):
             execution["verification_overridden"] = config["verification_override"]
         if config.get("verification") and not config.get("verification_override"):

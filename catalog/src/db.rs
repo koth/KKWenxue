@@ -9,8 +9,15 @@ use crate::parsers::{Detail, ListItem};
 use crate::sources::{ExternalDetail, ExternalListItem};
 
 pub fn open(path: &str) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
-    init(&conn)?;
+    let conn = open_existing(path)?;
+    // Replaying the multi-million-row legacy backfill on every incremental
+    // run blocks API writers and can resurrect retired source rows.
+    const SCHEMA_VERSION: i64 = 1;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < SCHEMA_VERSION {
+        init(&conn)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
     Ok(conn)
 }
 
@@ -111,9 +118,6 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(job_id, source_id)
         );",
     )?;
-    init_multi_source_schema(conn)?;
-    backfill_legacy_source_bindings(conn)?;
-    migrate_legacy_task_bindings(conn)?;
     let has_hash = conn
         .prepare("PRAGMA table_info(book_chapters)")?
         .query_map([], |row| row.get::<_, String>(1))?
@@ -123,6 +127,9 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     if !has_hash {
         conn.execute("ALTER TABLE book_chapters ADD COLUMN body_sha256 TEXT", [])?;
     }
+    init_multi_source_schema(conn)?;
+    backfill_legacy_source_bindings(conn)?;
+    migrate_legacy_task_bindings(conn)?;
     Ok(())
 }
 
@@ -469,20 +476,6 @@ fn next_internal_book_id(conn: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
-fn source_book_binding(
-    conn: &Connection,
-    source_key: &str,
-    external_book_id: &str,
-) -> rusqlite::Result<Option<(i64, i64)>> {
-    conn.query_row(
-        "SELECT book_source_id,book_id FROM book_sources
-         WHERE source_key=?1 AND external_book_id=?2",
-        params![source_key, external_book_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-}
-
 fn resolve_source_book(
     conn: &Connection,
     source_key: &str,
@@ -490,10 +483,10 @@ fn resolve_source_book(
     title: &str,
     author: &str,
 ) -> rusqlite::Result<(i64, i64)> {
-    if let Some(binding) = source_book_binding(conn, source_key, external_book_id)
+    if let Some(binding) = find_external_book(conn, source_key, external_book_id)
         .map_err(|error| contextual_db_error("find source binding", error))?
     {
-        return Ok(binding);
+        return Ok((binding.book_id, binding.book_source_id));
     }
     let normalized_title = normalize_catalog_text(title);
     let normalized_author = normalize_catalog_text(author);
@@ -620,7 +613,7 @@ pub fn upsert_source_list(
     source_key: &str,
     item: &ExternalListItem,
 ) -> rusqlite::Result<i64> {
-    let (book_id, _) = resolve_source_book(
+    let (book_id, book_source_id) = resolve_source_book(
         conn,
         source_key,
         &item.external_book_id,
@@ -628,14 +621,11 @@ pub fn upsert_source_list(
         &item.author,
     )?;
     let now = now();
-    let (book_source_id, binding_state): (i64, String) = conn
-        .query_row(
-            "SELECT book_source_id,binding_state FROM book_sources
-             WHERE source_key=?1 AND external_book_id=?2",
-            params![source_key, item.external_book_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map_err(|error| contextual_db_error("load source binding by external ID", error))?;
+    let binding_state: String = conn.query_row(
+        "SELECT binding_state FROM book_sources WHERE book_source_id=?1",
+        params![book_source_id],
+        |row| row.get(0),
+    )?;
     conn.execute(
         "UPDATE books SET
             title=CASE WHEN ?2<>'' THEN ?2 ELSE title END,
@@ -645,7 +635,8 @@ pub fn upsert_source_list(
             category=?6,status=?7,latest_chapter_id=CAST(?8 AS INTEGER),
             latest_chapter=?9,list_seen_at=?10,meta_level=MAX(meta_level,1)
          WHERE COALESCE(book_id,id)=?1
-           AND (match_state<>'confirmed' OR ?11='confirmed')",
+           AND (match_state<>'confirmed' OR
+                (?11='confirmed' AND canonical_title=?4 AND canonical_author=?5))",
         params![
             book_id,
             item.title,
@@ -679,66 +670,105 @@ pub fn upsert_source_list(
     Ok(book_id)
 }
 
+/// A stale binding must pass the same prefix check as a confirmed one. A
+/// previous failure must never turn the next scan into an unchecked import.
+fn directory_extends_snapshot(
+    conn: &Connection,
+    binding: &BookSourceRow,
+    detail: &ExternalDetail,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT ordinal,external_chapter_id,source_title,source_revision
+         FROM source_chapters WHERE book_source_id=?1 ORDER BY ordinal",
+    )?;
+    let mut rows = stmt.query(params![binding.book_source_id])?;
+    let mut digest = sha2::Sha256::new();
+    let mut index = 0;
+    let mut mixed = false;
+    while let Some(row) = rows.next()? {
+        if !binding.source_revision.is_empty()
+            && row.get::<_, String>(3)? != binding.source_revision
+        {
+            mixed = true;
+            continue;
+        }
+        let id: String = row.get(1)?;
+        let title: String = row.get(2)?;
+        if row.get::<_, i64>(0)? != index as i64
+            || !detail.chapters.get(index).is_some_and(|chapter| {
+                chapter.external_chapter_id == id
+                    && normalize_catalog_text(&chapter.title) == normalize_catalog_text(&title)
+            })
+        {
+            return Ok(false);
+        }
+        digest.update(format!("{id}:{title}\n"));
+        index += 1;
+    }
+    Ok(!mixed || (index > 0 && format!("{:x}", digest.finalize()) == binding.source_revision))
+}
+
 pub fn upsert_source_detail(
     conn: &Connection,
     source_key: &str,
     detail: &ExternalDetail,
 ) -> rusqlite::Result<i64> {
-    let prior = conn
-        .query_row(
-            "SELECT book_source_id,binding_state FROM book_sources
-             WHERE source_key=?1 AND external_book_id=?2",
-            params![source_key, detail.external_book_id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    if let Some((book_source_id, state)) = prior {
-        if state == "confirmed" {
-            let old = conn
-                .prepare(
-                    "SELECT external_chapter_id,source_title FROM source_chapters
-                     WHERE book_source_id=?1 ORDER BY ordinal",
-                )?
-                .query_map(params![book_source_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let safe_append = !old.is_empty()
-                && detail.chapters.len() >= old.len()
-                && old.iter().enumerate().all(|(index, (id, title))| {
-                    detail.chapters.get(index).is_some_and(|chapter| {
-                        chapter.external_chapter_id == *id
-                            && normalize_catalog_text(&chapter.title)
-                                == normalize_catalog_text(title)
-                    })
-                });
-            if !old.is_empty() && !safe_append {
-                conn.execute(
+    let mut ids = std::collections::HashSet::new();
+    if detail.chapters.is_empty()
+        || detail.chapters.iter().enumerate().any(|(index, chapter)| {
+            chapter.ordinal != index
+                || chapter.title.trim().is_empty()
+                || !ids.insert(chapter.external_chapter_id.as_str())
+        })
+        || detail
+            .latest_external_chapter_id
+            .as_deref()
+            .is_some_and(|id| !ids.contains(id))
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    // Validate and replace against one snapshot, including when a second worker
+    // or a manual source check is refreshing the same binding.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(prior) = find_external_book(&tx, source_key, &detail.external_book_id)? {
+        let book = get_book(&tx, prior.book_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let same_book = normalize_catalog_text(&book.title)
+            == normalize_catalog_text(&detail.title)
+            && normalize_catalog_text(&book.author) == normalize_catalog_text(&detail.author);
+        let protected = matches!(prior.binding_state.as_str(), "confirmed" | "stale");
+        if !same_book || !directory_extends_snapshot(&tx, &prior, detail)? {
+            if protected && prior.binding_state != "stale" {
+                tx.execute(
                     "UPDATE book_sources SET binding_state='stale',last_checked_at=?2,
                         updated_at=?2 WHERE book_source_id=?1",
-                    params![book_source_id, now()],
+                    params![prior.book_source_id, now()],
                 )?;
-                let after = serde_json::json!({
-                    "bindingState": "stale",
-                    "reason": "chapter_reorder_or_missing"
-                });
                 audit_event(
-                    conn,
+                    &tx,
                     Some(source_key),
                     Some(&detail.external_book_id),
-                    None,
-                    Some(book_source_id),
+                    Some(prior.book_id),
+                    Some(prior.book_source_id),
                     "source_manifest_conflict",
                     None,
-                    Some(&after),
-                    "confirmed source directory changed order or removed chapters",
+                    Some(&serde_json::json!({"bindingState": "stale"})),
+                    "book metadata or published directory changed",
                     "system",
                 )?;
-                return Err(rusqlite::Error::InvalidQuery);
+                tx.commit()?;
             }
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        // Older builds accumulated rows from different directory revisions.
+        // Prune only after verifying the last published snapshot and its prefix.
+        if !prior.source_revision.is_empty() {
+            tx.execute(
+                "DELETE FROM source_chapters WHERE book_source_id=?1 AND source_revision<>?2",
+                params![prior.book_source_id, prior.source_revision],
+            )?;
         }
     }
-    let tx = conn.unchecked_transaction()?;
     let list = ExternalListItem {
         external_book_id: detail.external_book_id.clone(),
         title: detail.title.clone(),
@@ -780,7 +810,8 @@ pub fn upsert_source_detail(
         .into_iter()
         .collect::<std::collections::HashSet<_>>();
     let mut can_confirm = matching_books.len() <= 1;
-    if binding_state != "confirmed" && matching_books.len() == 1 {
+    let previously_bound = matches!(binding_state.as_str(), "confirmed" | "stale");
+    if !previously_bound && matching_books.len() == 1 {
         let target = *matching_books.iter().next().unwrap();
         let occupied: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM book_sources
@@ -799,7 +830,7 @@ pub fn upsert_source_detail(
             can_confirm = false;
         }
     }
-    let final_state = if binding_state == "confirmed" || can_confirm {
+    let final_state = if previously_bound || can_confirm {
         "confirmed"
     } else {
         "candidate"
@@ -972,6 +1003,13 @@ pub fn upsert_source_detail(
             ],
         )?;
     }
+    // A failed fetch keeps its request. Only a complete directory advances
+    // the freshness watermark, in the same transaction as the chapters.
+    clear_source_refreshes(&tx, source_key, &[book_source_id])?;
+    if final_state == "confirmed" {
+        mark_source_recent_update(&tx, book_source_id)?;
+        mark_recent_update(&tx, book_id)?;
+    }
     tx.commit()?;
     Ok(book_id)
 }
@@ -986,11 +1024,15 @@ fn backfill_legacy_source_bindings(conn: &Connection) -> rusqlite::Result<()> {
          SELECT book_id,'suduguu',CAST(id AS TEXT),('/' || id || '/'),title,author,
                 lower(trim(title)),lower(trim(author)),'confirmed',1,
                 CAST(COALESCE(latest_chapter_id,0) AS TEXT),last_update_at,?1,?1
-         FROM books",
+         FROM books WHERE id IN (SELECT legacy_id FROM book_identity_migration)",
         params![now],
     )?;
     let legacy_metadata = conn
-        .prepare("SELECT COALESCE(book_id,id),title,author FROM books")?
+        .prepare(
+            "SELECT book_id,title,author FROM books
+                  WHERE id IN (SELECT legacy_id FROM book_identity_migration)
+                    AND (canonical_title='' OR canonical_author='')",
+        )?
         .query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -1035,7 +1077,9 @@ fn backfill_legacy_source_bindings(conn: &Connection) -> rusqlite::Result<()> {
              body_sha256,source_revision,last_seen_at)
          SELECT book_source_id,COALESCE(external_chapter_id,CAST(source_id AS TEXT)),
                 chapter_id,chapter_index,title,body_sha256,'legacy',?1
-         FROM book_chapters WHERE book_source_id IS NOT NULL",
+         FROM book_chapters WHERE book_source_id IN (
+            SELECT book_source_id FROM book_sources WHERE source_key='suduguu' AND source_revision=''
+         )",
         params![now],
     )?;
     conn.execute(
@@ -2403,18 +2447,30 @@ pub fn known_latest_chapters(
     Ok(map)
 }
 
-pub fn known_latest_chapters_for_source(
+/// Persist the list watermark and its outstanding detail fetch together.
+/// A process exit after the list scan must not lose the chapter update.
+pub fn record_source_listing(
     conn: &Connection,
     source_key: &str,
-) -> rusqlite::Result<std::collections::HashMap<String, i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT external_book_id,COALESCE(CAST(latest_external_chapter_id AS INTEGER),0)
-         FROM book_sources WHERE source_key=?1",
-    )?;
-    let rows = stmt.query_map(params![source_key], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    rows.collect()
+    item: &ExternalListItem,
+) -> rusqlite::Result<bool> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let old = find_external_book(&tx, source_key, &item.external_book_id)?;
+    let changed = old.as_ref().is_none_or(|binding| {
+        binding.latest_external_chapter_id != item.latest_external_chapter_id
+    });
+    if old.is_some_and(|binding| matches!(binding.binding_state.as_str(), "disabled" | "rejected"))
+    {
+        return Ok(false);
+    }
+    let book_id = upsert_source_list(&tx, source_key, item)?;
+    if changed {
+        let binding = find_book_source(&tx, book_id, source_key)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        request_source_refresh(&tx, binding.book_source_id)?;
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 pub fn pending_source_detail_ids(
@@ -2449,35 +2505,6 @@ pub fn pending_source_manifest_ids(
     )?;
     let rows = stmt.query_map(params![source_key, limit as i64], |r| r.get(0))?;
     rows.collect()
-}
-
-pub fn source_external_ids_for_books(
-    conn: &Connection,
-    source_key: &str,
-    book_ids: &[i64],
-) -> rusqlite::Result<Vec<String>> {
-    if book_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let placeholders = (0..book_ids.len())
-        .map(|index| format!("?{}", index + 2))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT external_book_id FROM book_sources
-         WHERE source_key=?1 AND book_id IN ({placeholders})
-         ORDER BY external_book_id"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(book_ids.len() + 1);
-    values.push(&source_key);
-    for book_id in book_ids {
-        values.push(book_id);
-    }
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(values), |r| r.get(0))?
-        .collect();
-    rows
 }
 
 pub fn source_chapters(
@@ -2542,13 +2569,17 @@ pub fn source_has_ambiguity(
     book_id: i64,
     source_key: &str,
 ) -> rusqlite::Result<bool> {
-    // Mapping ambiguity only means that a source chapter could not be
-    // matched to the canonical cross-source chapter.  Source-scoped
-    // manifests and chapter requests use source_chapter_id and can still
-    // serve these chapters safely, so duplicate titles or a missing
-    // canonical mapping must not make an otherwise valid source unusable.
-    let _ = (conn, book_id, source_key);
-    Ok(false)
+    // Duplicate titles are legal. Duplicate or missing physical positions
+    // break cursor pagination and indicate a mixed or incomplete snapshot.
+    conn.query_row(
+        "SELECT COUNT(*)>0 AND (MIN(sc.ordinal)<>0 OR MAX(sc.ordinal)<>COUNT(*)-1
+             OR COUNT(DISTINCT sc.ordinal)<>COUNT(*)
+             OR MAX(bs.source_revision<>'' AND sc.source_revision<>bs.source_revision))
+         FROM source_chapters sc JOIN book_sources bs ON bs.book_source_id=sc.book_source_id
+         WHERE bs.book_id=?1 AND bs.source_key=?2",
+        params![book_id, source_key],
+        |r| r.get(0),
+    )
 }
 
 pub fn source_chapter(
@@ -2760,8 +2791,22 @@ pub fn request_refresh(conn: &Connection, book_id: i64) -> rusqlite::Result<()> 
 pub fn request_source_refresh(conn: &Connection, book_source_id: i64) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO source_refresh_requests(book_source_id,requested_at) VALUES(?1,?2)
-         ON CONFLICT(book_source_id) DO UPDATE SET requested_at=excluded.requested_at",
+         ON CONFLICT(book_source_id) DO NOTHING",
         params![book_source_id, now()],
+    )?;
+    Ok(())
+}
+
+pub fn defer_source_refresh(
+    conn: &Connection,
+    source_key: &str,
+    external_book_id: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE source_refresh_requests SET requested_at=?3 WHERE book_source_id=(
+            SELECT book_source_id FROM book_sources WHERE source_key=?1 AND external_book_id=?2
+        )",
+        params![source_key, external_book_id, now()],
     )?;
     Ok(())
 }
@@ -2770,17 +2815,15 @@ pub fn pending_source_refreshes(
     conn: &Connection,
     source_key: &str,
     limit: usize,
-) -> rusqlite::Result<Vec<(i64, i64)>> {
+) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(
-        "SELECT r.book_source_id,bs.book_id
+        "SELECT bs.external_book_id
          FROM source_refresh_requests r
          JOIN book_sources bs ON bs.book_source_id=r.book_source_id
-         WHERE bs.source_key=?1
+         WHERE bs.source_key=?1 AND bs.binding_state NOT IN ('disabled','rejected')
          ORDER BY r.requested_at,r.book_source_id LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![source_key, limit as i64], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })?;
+    let rows = stmt.query_map(params![source_key, limit as i64], |r| r.get(0))?;
     rows.collect()
 }
 
@@ -3387,6 +3430,47 @@ mod tests {
             .unwrap()
             .iter()
             .all(|source| source.binding_state == "confirmed"));
+
+        // The second binding's primary key is not the logical book ID.
+        let mut next = detail("407", "第二章");
+        next.chapters.push(crate::sources::ExternalChapter {
+            external_chapter_id: "3".into(),
+            ordinal: 2,
+            title: "第三章".into(),
+        });
+        next.latest_external_chapter_id = Some("3".into());
+        next.latest_chapter = "第三章".into();
+        let listing = ExternalListItem {
+            external_book_id: next.external_book_id.clone(),
+            title: next.title.clone(),
+            author: next.author.clone(),
+            category: next.category.clone(),
+            status: next.status.clone(),
+            latest_external_chapter_id: next.latest_external_chapter_id.clone(),
+            latest_chapter: next.latest_chapter.clone(),
+        };
+        assert!(record_source_listing(&conn, "sudugu520", &listing).unwrap());
+        let mut truncated = next.clone();
+        truncated.chapters.pop();
+        assert!(upsert_source_detail(&conn, "sudugu520", &truncated).is_err());
+        assert!(!record_source_listing(&conn, "sudugu520", &listing).unwrap());
+        assert_eq!(
+            pending_source_refreshes(&conn, "sudugu520", 10).unwrap(),
+            ["407"]
+        );
+        assert_eq!(
+            upsert_source_detail(&conn, "sudugu520", &next).unwrap(),
+            first
+        );
+        assert!(pending_source_refreshes(&conn, "sudugu520", 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(source_chapter_count(&conn, first, "sudugu520").unwrap(), 3);
+        assert_eq!(source_chapter_count(&conn, first, "suduguu").unwrap(), 2);
+        assert_eq!(
+            get_book(&conn, first).unwrap().unwrap().latest_chapter,
+            "第三章"
+        );
     }
 
     #[test]
@@ -3430,6 +3514,57 @@ mod tests {
         assert_eq!(source.binding_state, "stale");
         let ids = source_chapters(&conn, book, "suduguu", 10, None).unwrap();
         assert_eq!(ids[0]["externalChapterId"], "1");
+        // Repeated failures must not grow the directory or silently re-confirm it.
+        for _ in 0..2 {
+            assert!(upsert_source_detail(
+                &conn,
+                "suduguu",
+                &make(vec![("9", 0, "错误章节"), ("2", 1, "第二章")])
+            )
+            .is_err());
+        }
+        assert_eq!(
+            source_chapters(&conn, book, "suduguu", 10, None).unwrap(),
+            ids
+        );
+        assert_eq!(
+            find_book_source(&conn, book, "suduguu")
+                .unwrap()
+                .unwrap()
+                .binding_state,
+            "stale"
+        );
+        // A previously mixed snapshot is repairable only if the recorded
+        // digest verifies the last known directory and the fetch extends it.
+        conn.execute("INSERT INTO source_chapters(book_source_id,external_chapter_id,ordinal,source_title,source_revision)
+            VALUES(?1,'9',0,'旧版本多余记录','obsolete')", [source.book_source_id]).unwrap();
+        assert!(source_has_ambiguity(&conn, book, "suduguu").unwrap());
+        let good = make(vec![
+            ("1", 0, "第一章"),
+            ("2", 1, "第二章"),
+            ("3", 2, "第三章"),
+        ]);
+        conn.execute("UPDATE book_sources SET source_revision='invalid'", [])
+            .unwrap();
+        assert!(upsert_source_detail(&conn, "suduguu", &good).is_err());
+        assert_eq!(source_chapter_count(&conn, book, "suduguu").unwrap(), 3);
+        conn.execute(
+            "UPDATE book_sources SET source_revision=?1",
+            [&source.source_revision],
+        )
+        .unwrap();
+        assert_eq!(upsert_source_detail(&conn, "suduguu", &good).unwrap(), book);
+        assert!(!source_has_ambiguity(&conn, book, "suduguu").unwrap());
+        let repaired = source_chapters(&conn, book, "suduguu", 10, None).unwrap();
+        assert_eq!(&repaired[..2], ids.as_slice());
+        assert_eq!(repaired[2]["externalChapterId"], "3");
+        assert_eq!(
+            find_book_source(&conn, book, "suduguu")
+                .unwrap()
+                .unwrap()
+                .binding_state,
+            "confirmed"
+        );
     }
 
     #[test]

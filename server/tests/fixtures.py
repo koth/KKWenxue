@@ -38,7 +38,9 @@ def install_test_voice(settings):
     settings.zonos_binary.chmod(0o700)
     settings.zonos_voice_path.mkdir(parents=True,exist_ok=True)
     voices=[]
-    for speaker,name in [('clone:linchuan-zonos3-v1','LinChuan'),('clone:'+DEFAULT_CLONE_ID,DEFAULT_VOICE_NAME)]:
+    for speaker,name in [('clone:linchuan-zonos3-v1','LinChuan'),('clone:'+DEFAULT_CLONE_ID,DEFAULT_VOICE_NAME),
+                         ('clone:liluoshuoshuren-zonos3-v2','利落说书人'),
+                         ('clone:nianqingshuoshuren-zonos3-v3','青年说书人')]:
         audio=settings.zonos_voice_path/(name+'.wav');audio.write_bytes(b'test reference')
         codes=audio.with_suffix('.codes.npy');np.save(codes,np.zeros((24,10),dtype='int64'))
         voices.append(dict(speaker=speaker,native_name=audio.name,

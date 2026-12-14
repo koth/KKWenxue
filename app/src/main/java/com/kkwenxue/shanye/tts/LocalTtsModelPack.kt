@@ -10,6 +10,7 @@ import java.net.URI
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import com.kkwenxue.shanye.data.SynthesisPayload
 import com.kkwenxue.shanye.data.RelayConnection
 
 data class LocalTtsFile(val name: String, val path: String, val bytes: Long, val sha256: String)
@@ -57,12 +58,13 @@ class LocalTtsModelPack(context: Context) {
             return manifest
         }
         val asset = when (voiceId) {
+            SynthesisPayload.SHUOSHUREN3_VOICE_ID -> SHUOSHUREN3_VOICE_ASSET
             LocalTtsRuntime.DEFAULT_VOICE_ID -> XINPAI_VOICE_ASSET
             "clone-linchuan-zonos3-v1" -> "LinChuan.codes.npy"
             "clone-shuoshuxiansheng-zonos3-v2" -> "说书先生.codes.npy"
-            "clone-nianqingshuoshuren-zonos3-v2" -> "青年说书人.codes.npy"
+            SynthesisPayload.QINGNIAN_VOICE_ID -> QINGNIAN_VOICE_ASSET
             "clone-chenwenqingnian-zonos3-v1" -> "沉稳青年.codes.npy"
-            "clone-liluoshuoshuren-zonos3-v1" -> "利落说书人.codes.npy"
+            SynthesisPayload.LILUO_VOICE_ID -> LILUO_VOICE_ASSET
             "clone-upload-74aafeb754c30a3bdb9a0f0c" -> "GanLianShuoShuRen.codes.npy"
             else -> return manifest
         }
@@ -340,9 +342,10 @@ class LocalTtsModelPack(context: Context) {
             lower == "shuqing" -> "clone:shuqing-zonos3-v1"
             lower == "story" -> "clone:story-zonos3-v1"
             lower == "说书先生" -> "clone:shuoshuxiansheng-zonos3-v2"
-            lower == "青年说书人" -> "clone:nianqingshuoshuren-zonos3-v2"
+            asset == QINGNIAN_VOICE_ASSET -> "clone:nianqingshuoshuren-zonos3-v3"
             lower == "沉稳青年" -> "clone:chenwenqingnian-zonos3-v1"
-            lower == "利落说书人" -> "clone:liluoshuoshuren-zonos3-v1"
+            asset == LILUO_VOICE_ASSET -> "clone:liluoshuoshuren-zonos3-v2"
+            asset == SHUOSHUREN3_VOICE_ASSET -> "clone:shuoshuren3-zonos3-v1"
             asset == XINPAI_VOICE_ASSET -> "clone:xinpaishuoshuren-zonos3-v1"
             lower == "ganlianshuoshuren" -> "clone:upload-74aafeb754c30a3bdb9a0f0c"
             lower.contains("shuoshuren1") -> "clone:upload-53677481cc5fa643ef6413ff"
@@ -352,9 +355,10 @@ class LocalTtsModelPack(context: Context) {
         val name = when {
             lower.contains("linchuan") -> "林川"
             lower == "说书先生" -> "说书先生"
-            lower == "青年说书人" -> "青年说书人"
+            asset == QINGNIAN_VOICE_ASSET -> "青年说书人"
             lower == "沉稳青年" -> "沉稳青年"
-            lower == "利落说书人" -> "利落说书人"
+            asset == LILUO_VOICE_ASSET -> "利落说书人"
+            asset == SHUOSHUREN3_VOICE_ASSET -> "说书人3"
             asset == XINPAI_VOICE_ASSET -> "新派说书人"
             lower == "ganlianshuoshuren" -> "干练说书人"
             lower.contains("shuoshuren1") -> "说书人一"
@@ -519,14 +523,18 @@ class LocalTtsModelPack(context: Context) {
     }
 
     companion object {
+        private const val LILUO_VOICE_ASSET = "RenGong2.codes.npy"
+        private const val QINGNIAN_VOICE_ASSET = "QingNianShuoShuRen.codes.npy"
+        private const val SHUOSHUREN3_VOICE_ASSET = "ShuoShuRen3.codes.npy"
         private const val XINPAI_VOICE_ASSET = "XinPaiShuoShuRen.codes.npy"
         private val BUILTIN_VOICE_ASSETS = listOf(
             XINPAI_VOICE_ASSET,
+            SHUOSHUREN3_VOICE_ASSET,
             "LinChuan.codes.npy",
             "说书先生.codes.npy",
-            "青年说书人.codes.npy",
+            QINGNIAN_VOICE_ASSET,
             "沉稳青年.codes.npy",
-            "利落说书人.codes.npy",
+            LILUO_VOICE_ASSET,
             "GanLianShuoShuRen.codes.npy",
         )
         private const val REMOTE_BASE = "https://hf-mirror.com/Zyphra/ZONOS3-Mini/resolve/main/gguf/"

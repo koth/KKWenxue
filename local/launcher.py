@@ -22,14 +22,17 @@ from urllib.parse import urlsplit, unquote
 import webbrowser
 
 from .library import LocalLibrary
-from .local_synthesis import LocalSynthesisEngine, LocalSynthesisUnavailable
+from .local_synthesis import LOCAL_ENGINE, OMNIVOICE_ENGINE, LocalSynthesisEngine, LocalSynthesisUnavailable
 from .minimax_voice_design import DEFAULT_ENDPOINT, MiniMaxError, MiniMaxVoiceDesign
 from .server_library import ServerLibrary
 from .voice_clone import LocalVoiceEncoder
+from server.voices import DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID, QINGNIAN_VOICE_NAME
 from tts.common import digest, exclusive_file_lock, has_spoken_content
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DOWNLOADS = ROOT / ".workbench/server-library.sqlite"
+DEFAULT_TTS_HOST = "nvidia@192.168.3.177"
+DEFAULT_REMOTE_STATE = "/home/nvidia/.local/share/shanye-tts"
 LOCAL_NARRATOR_INSTRUCTION = (
     "You are a helpful assistant. 用标准普通话，以平静自然的语气讲述故事，语速适中。<|endofprompt|>"
 )
@@ -98,9 +101,13 @@ class LocalVoiceCatalog:
                 roots.append(root)
         for root in roots:
             builtin = root == self.root.resolve()
+            replacement = builtin and (root / "任公2.mp3").is_file()
             for audio in sorted(root.iterdir(), key=lambda path: path.name.lower()):
                 if audio.suffix.lower() not in self.AUDIO_SUFFIXES:
                     continue
+                if replacement and audio.stem == "利落说书人":
+                    continue
+                name = "利落说书人" if builtin and audio.name == "任公2.mp3" else audio.stem
                 alias = self.CODE_ALIASES.get(audio.stem, audio.stem)
                 code = root / f"{audio.stem}.codes.npy"
                 if not code.is_file():
@@ -131,7 +138,7 @@ class LocalVoiceCatalog:
                         ready_reason = "本地预编码参考音色"
                 self.entries[identifier] = {
                     "id": identifier,
-                    "name": audio.stem,
+                    "name": name,
                     "speaker": "local:" + identifier,
                     "audio": audio,
                     "codes": code if code.is_file() else None,
@@ -266,9 +273,10 @@ class LocalVoiceCatalog:
             local_entries.extend(self._libra_entries().values())
         local = [self._voice(entry) for entry in local_entries]
         default = remote.get("default_preset_id")
-        if default:
-            published_default = [voice for voice in remote.get("voices", []) if voice["preset_id"] == default]
-            local = self._merge(published_default, local, "label")
+        defaults = dict(remote.get("default_preset_ids") or {})
+        preferred_ids = {default, *defaults.values()}
+        published_defaults = [voice for voice in remote.get("voices", []) if voice["preset_id"] in preferred_ids]
+        local = self._merge(published_defaults, local, "label")
         voices = self._merge(local, remote.get("voices", []), "label")
         if not default:
             default = next(
@@ -276,8 +284,15 @@ class LocalVoiceCatalog:
                  for voice in local if voice["label"] == name),
                 local[0]["preset_id"] if local else "",
             )
+        if not remote_library.transport.online:
+            defaults[LOCAL_ENGINE] = default
+            omni = next((entry for entry in local_entries if entry.get("builtin")
+                         and entry.get("omnivoice_ready") and entry["name"] == QINGNIAN_VOICE_NAME), None)
+            if omni:
+                defaults[OMNIVOICE_ENGINE] = omni["id"]
         return {
             **remote,
+            "default_preset_ids": defaults,
             "engine": remote.get("engine", "local-catalog"),
             "voices": voices,
             "default_preset_id": default,
@@ -295,7 +310,7 @@ class LocalVoiceCatalog:
             local_entries.extend(self._libra_entries().values())
         local = [self._preset(entry) for entry in local_entries]
         published = remote.get("items", [])
-        preferred = [item for item in published if item["id"] == "clone-xinpaishuoshuren-zonos3-v1"]
+        preferred = [item for item in published if item["id"] in {DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID}]
         local = self._merge(preferred, local, "name")
         return {"items": self._merge(local, published, "name")}
 
@@ -498,7 +513,7 @@ class Transport:
         finally:
             connection.close()
 
-    def start(self):
+    def start(self, *, background=True):
         if self.offline:
             self.online = False
             return False
@@ -506,6 +521,9 @@ class Transport:
             self.credential()
             self.online = True
             return True
+        if not background:
+            self._connect()
+            return self.online
         # The catalogue and demo book are local features.  Start the UI
         # immediately; the optional remote synthesis connection is retried in
         # the background instead of delaying startup on an SSH timeout.
@@ -566,8 +584,13 @@ class Transport:
         # Fail fast for bad SSH options, authentication failures, and an
         # occupied local forward port instead of leaving the UI half-started.
         try:
-            self.process.wait(timeout=0.8)
+            status = self.process.wait(timeout=0.8)
         except subprocess.TimeoutExpired:
+            return True
+        if status == 0:
+            # An existing OpenSSH master can take ownership of the forward.
+            # _connect still checks the authenticated health endpoint.
+            self._close_process()
             return True
         failure = self._take_process_failure()
         if failure:
@@ -661,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass  # Do not put credentials or media query strings into logs.
 
-    def reply(self, status, body, content_type="application/json"):
+    def reply(self, status, body, content_type="application/json", headers=None):
         payload = (
             body
             if isinstance(body, bytes)
@@ -671,9 +694,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(payload)
+
+    def preview_audio(self, path):
+        with path.open("rb") as audio:
+            size = os.fstat(audio.fileno()).st_size
+            headers = {"Accept-Ranges": "bytes"}
+            # Browsers request a single range when jumping to a later cue.
+            match = re.fullmatch(r"bytes=([0-9]{0,19})-([0-9]{0,19})", self.headers.get("Range", ""))
+            if not match or not any(match.groups()):
+                return self.reply(200, audio.read(), "audio/wav", headers)
+            first, last = match.groups()
+            start = int(first) if first else max(0, size - int(last))
+            end = min(size - 1, int(last)) if first and last else size - 1
+            if end < start:
+                return self.reply(416, b"", "audio/wav", {**headers, "Content-Range": f"bytes */{size}"})
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+            audio.seek(start)
+            return self.reply(206, audio.read(end - start + 1), "audio/wav", headers)
 
     def handle_request(self):
         port = self.server.server_address[1]
@@ -707,6 +749,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"items": self.server.local_synthesis.list_jobs(), "total": len(self.server.local_synthesis.list_jobs())})
         if path == "/api/v1/jobs/estimate" and self.command == "POST" and not self.server.transport.online:
             return self.reply(200, self.server.offline_estimate(self.read_json()))
+        if path == "/api/v1/local-preview-passages" and write:
+            try:
+                choices = self.server.local_synthesis.preview_choices(
+                    self.read_json(), self.server.library, self.server.voice_catalog)
+                return self.reply(200, choices)
+            except (KeyError, TypeError, ValueError) as exc:
+                return self.reply(422, {"error": {"message": str(exc)}})
         if path == "/api/v1/previews" and self.command == "POST":
             try:
                 payload = self.read_json()
@@ -750,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
                     if path.endswith("/manifest"):
                         return self.reply(200, Path(artifact["manifest_path"]).read_bytes())
                     if path.endswith("/audio"):
-                        return self.reply(200, Path(artifact["audio_path"]).read_bytes(), "audio/wav")
+                        return self.preview_audio(Path(artifact["audio_path"]))
                 except KeyError:
                     return self.reply(404, {"error": {"message": "本地试听产物不存在"}})
         if path == "/api/v1/server-library/books" and self.command == "GET":
@@ -1158,11 +1207,11 @@ def make_server(transport, port=17861, dist=ROOT / "web/dist", library_path=None
 
 def main():
     parser = argparse.ArgumentParser(description="山页本地语音工作台")
-    parser.add_argument("--host", default="jetson@192.168.3.33")
+    parser.add_argument("--host", default=DEFAULT_TTS_HOST)
     parser.add_argument("--port", type=int, default=17861)
     parser.add_argument("--tunnel-port", type=int, default=17860)
     parser.add_argument("--remote-port", type=int, default=17860)
-    parser.add_argument("--remote-state", default="/home/jetson/.local/share/shanye-tts")
+    parser.add_argument("--remote-state", default=DEFAULT_REMOTE_STATE)
     parser.add_argument("--token-file", type=Path)
     parser.add_argument(
         "--direct", action="store_true", help="Connect a local API for development"

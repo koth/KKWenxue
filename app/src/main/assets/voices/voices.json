@@ -7,6 +7,12 @@
       "reference_text": "山风拂过，少年缓缓睁开双眼，望向远处的群山。\n“这江湖，倒是比我想象中有趣。”\n他轻笑一声，提剑下山。"
     },
     {
+      "speaker": "clone:shuoshuren3-zonos3-v1",
+      "name": "说书人3",
+      "codes_path": "voices/ShuoShuRen3.codes.npy",
+      "reference_text": "山风拂过，少年缓缓睁开双眼，望向远处的群山。\n“这江湖，倒是比我想象中有趣。”\n他轻笑一声，提剑下山。"
+    },
+    {
       "speaker": "clone:linchuan-zonos3-v1",
       "name": "林川",
       "codes_path": "voices/LinChuan.codes.npy",
@@ -19,10 +25,10 @@
       "reference_text": "这三年来，他受尽冷眼，尝遍屈辱。\n可谁也没有想到，那枚沉寂了整整三年的古戒，竟在这一刻，微微颤动起来。\n下一瞬，一股恐怖的气息，冲天而起！"
     },
     {
-      "speaker": "clone:nianqingshuoshuren-zonos3-v2",
+      "speaker": "clone:nianqingshuoshuren-zonos3-v3",
       "name": "青年说书人",
-      "codes_path": "voices/青年说书人.codes.npy",
-      "reference_text": "“哥们，你看看这是多少。” 杨逍指着计价器问。司机师傅憨厚的笑了笑，随即从将手伸进裤子右侧的那个小口袋，从里面摸出来一个车钥匙那么大的，小型的黑色遥控器。"
+      "codes_path": "voices/QingNianShuoShuRen.codes.npy",
+      "reference_text": "“竟是同宗吗？”刘治明显音调也高了一些，但马上又稍显迟疑起来，只最后缓缓追问。“你父祖……罢了！你若自北面来，可晓得王师在北面进展如何？”"
     },
     {
       "speaker": "clone:chenwenqingnian-zonos3-v1",
@@ -31,10 +37,10 @@
       "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸，是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己。"
     },
     {
-      "speaker": "clone:liluoshuoshuren-zonos3-v1",
+      "speaker": "clone:liluoshuoshuren-zonos3-v2",
       "name": "利落说书人",
-      "codes_path": "voices/利落说书人.codes.npy",
-      "reference_text": "这一刹那，杨逍突然明白了，难怪他一直感觉有人盯着他，原来是这样。女鬼倒影中的脸，是她的背影，换句话说，此刻虽然看起来女鬼是背对自己，但实则她是面对着自己。"
+      "codes_path": "voices/RenGong2.codes.npy",
+      "reference_text": "“任公要见你。”刘三阿公嘴肿着，同时气喘吁吁。“速速随我去。”  刘乘心下一怔，倒也没多说什么，就跟着对方去了。"
     },
     {
       "speaker": "clone:upload-74aafeb754c30a3bdb9a0f0c",

@@ -245,8 +245,6 @@ async fn scan_updates(
         },
     )
     .map_err(|e| format!("ensure source failed: {e}"))?;
-    let known = db::known_latest_chapters_for_source(conn, adapter.source_key())
-        .map_err(|e| format!("load known source chapters failed: {e}"))?;
     let mut quiet = 0usize;
     let mut pages = 0usize;
     let mut seen = 0usize;
@@ -303,16 +301,9 @@ async fn scan_updates(
         let mut changed = 0usize;
         for item in &items {
             seen += 1;
-            let item_changed = known.get(&item.external_book_id).copied()
-                != item
-                    .latest_external_chapter_id
-                    .as_deref()
-                    .and_then(|value| value.parse::<i64>().ok());
-            if item_changed {
-                changed += 1;
-            }
-            let book_id = match db::upsert_source_list(conn, adapter.source_key(), item) {
-                Ok(book_id) => book_id,
+            match db::record_source_listing(conn, adapter.source_key(), item) {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
                 Err(error) => {
                     let message = format!(
                         "upsert source list {} ({}) failed: {error}",
@@ -326,21 +317,6 @@ async fn scan_updates(
                         &message,
                     );
                     eprintln!("  {message}，跳过此条继续");
-                    continue;
-                }
-            };
-            if item_changed {
-                db::mark_recent_update(conn, book_id)
-                    .map_err(|e| format!("mark book update {book_id} failed: {e}"))?;
-                if let Some(binding) =
-                    db::find_external_book(conn, adapter.source_key(), &item.external_book_id)
-                        .map_err(|e| {
-                            format!("load source binding {} failed: {e}", item.external_book_id)
-                        })?
-                {
-                    db::mark_source_recent_update(conn, binding.book_source_id).map_err(|e| {
-                        format!("mark source update {} failed: {e}", binding.book_source_id)
-                    })?;
                 }
             }
         }
@@ -396,96 +372,46 @@ async fn fetch_details(
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(id) = ids.get(i).cloned() else { break };
+                let failures_before = failed;
                 let url = format!("{base}{}", adapter.detail_path(&id).map_err(|e| e.message)?);
                 match fetcher.get(&url).await {
                     Ok((code, final_url, body))
                         if adapter.validate_response(code, &final_url, &body).is_ok() =>
                     {
                         match adapter.parse_detail(&body, &id) {
-                            Ok(mut d) => {
-                                let mut next_page = adapter.next_directory_page(&body);
-                                let mut seen = d
-                                    .chapters
-                                    .iter()
-                                    .map(|chapter| chapter.external_chapter_id.clone())
-                                    .collect::<std::collections::HashSet<_>>();
-                                let mut pages = 0usize;
-                                let mut complete = true;
-                                let mut visited = std::collections::HashSet::new();
-                                while let Some(page) = next_page {
-                                    if page <= 1 || page > 100 || !visited.insert(page) {
-                                        complete = false;
-                                        break;
-                                    }
-                                    let page_url = format!(
-                                        "{base}{}",
-                                        adapter
-                                            .directory_page_path(&id, page)
-                                            .map_err(|e| e.message)?
+                            Ok(detail) => {
+                                let result = sources::complete_directory(
+                                    adapter.as_ref(),
+                                    detail,
+                                    adapter.next_directory_page(&body),
+                                    |path| {
+                                        let url = format!("{base}{path}");
+                                        let fetcher = &fetcher;
+                                        async move { fetcher.get(&url).await }
+                                    },
+                                )
+                                .await;
+                                let persisted = result.and_then(|detail| {
+                                    db::upsert_source_detail(&conn, &source_key, &detail)
+                                        .map_err(|e| format!("目录写入失败: {e}"))
+                                });
+                                if let Err(message) = persisted {
+                                    failed += 1;
+                                    let _ = db::record_source_error(
+                                        &conn,
+                                        &source_key,
+                                        Some(&id),
+                                        "source_directory_error",
+                                        &message,
                                     );
-                                    match fetcher.get(&page_url).await {
-                                        Ok((code, final_url, page_body))
-                                            if adapter
-                                                .validate_response(code, &final_url, &page_body)
-                                                .is_ok() =>
-                                        {
-                                            if let Ok(page_detail) =
-                                                adapter.parse_detail(&page_body, &id)
-                                            {
-                                                for chapter in page_detail.chapters {
-                                                    if seen
-                                                        .insert(chapter.external_chapter_id.clone())
-                                                    {
-                                                        let mut chapter = chapter;
-                                                        // `parse_detail` numbers each directory
-                                                        // page from zero. Rebase appended pages
-                                                        // to one global ordinal before persisting,
-                                                        // otherwise page 2 is matched against the
-                                                        // beginning of the canonical directory.
-                                                        chapter.ordinal = d.chapters.len();
-                                                        d.chapters.push(chapter);
-                                                    }
-                                                }
-                                                next_page = adapter.next_directory_page(&page_body);
-                                                pages += 1;
-                                            } else {
-                                                complete = false;
-                                                break;
-                                            }
-                                        }
-                                        Ok((code, _, _)) => {
-                                            let _ = db::record_source_error(
-                                                &conn,
-                                                &source_key,
-                                                Some(&id),
-                                                "source_directory_error",
-                                                &format!("目录 {id}/p-{page} HTTP {code}"),
-                                            );
-                                            eprintln!("  目录 {id}/p-{page} HTTP {code}");
-                                            complete = false;
-                                            break;
-                                        }
-                                        Err(error) => {
-                                            let _ = db::record_source_error(
-                                                &conn,
-                                                &source_key,
-                                                Some(&id),
-                                                "source_directory_transport",
-                                                &error,
-                                            );
-                                            eprintln!("  目录 {id}/p-{page} 失败：{error}");
-                                            complete = false;
-                                            break;
-                                        }
-                                    }
-                                    if pages >= 100 && next_page.is_some() {
-                                        complete = false;
-                                        break;
-                                    }
-                                }
-                                if complete
-                                    && db::upsert_source_detail(&conn, &source_key, &d).is_ok()
-                                {
+                                    let _ = db::record_source_health(
+                                        &conn,
+                                        &source_key,
+                                        false,
+                                        Some("directory"),
+                                        Some(&message),
+                                    );
+                                } else {
                                     let _ =
                                         db::set_source_cursor(&conn, &source_key, None, Some(&id));
                                     let _ = db::record_source_health(
@@ -496,15 +422,6 @@ async fn fetch_details(
                                         None,
                                     );
                                     ok += 1;
-                                } else {
-                                    failed += 1;
-                                    let _ = db::record_source_health(
-                                        &conn,
-                                        &source_key,
-                                        false,
-                                        Some("persist"),
-                                        Some("目录写入失败"),
-                                    );
                                 }
                             }
                             Err(error) => {
@@ -577,6 +494,11 @@ async fn fetch_details(
                         );
                         eprintln!("  详情 {id} 失败：{e}");
                     }
+                }
+                if failed != failures_before {
+                    // A broken source must not starve newer requests when the batch is full.
+                    db::defer_source_refresh(&conn, &source_key, &id)
+                        .map_err(|e| format!("defer source refresh failed: {e}"))?;
                 }
                 let done = ok + failed;
                 if done % 100 == 0 {
@@ -700,8 +622,6 @@ async fn cmd_incremental(args: &[String]) -> Result<(), String> {
     let run = db::start_source_sync_run(&conn, "incremental", adapter.source_key())
         .map_err(|e| format!("start sync run failed: {e}"))?;
 
-    let before = db::known_latest_chapters_for_source(&conn, adapter.source_key())
-        .map_err(|e| format!("load source cursor failed: {e}"))?;
     let (pages, seen) = scan_updates(
         &conn,
         fetcher.as_ref(),
@@ -711,27 +631,8 @@ async fn cmd_incremental(args: &[String]) -> Result<(), String> {
     )
     .await
     .map_err(|e| format!("scan source updates failed: {e}"))?;
-    let requested = db::pending_source_refreshes(&conn, adapter.source_key(), 1000)
+    let changed_external = db::pending_source_refreshes(&conn, adapter.source_key(), 1000)
         .map_err(|e| format!("load pending source refreshes failed: {e}"))?;
-    let after = db::known_latest_chapters_for_source(&conn, adapter.source_key())
-        .map_err(|e| format!("load updated source cursor failed: {e}"))?;
-    let mut changed_external: Vec<String> = after
-        .iter()
-        .filter(|(id, cid)| before.get(*id).map(|old| old != *cid).unwrap_or(true))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let requested_book_ids = requested
-        .iter()
-        .map(|(_, book_id)| *book_id)
-        .collect::<Vec<_>>();
-    let requested_external =
-        db::source_external_ids_for_books(&conn, adapter.source_key(), &requested_book_ids)
-            .map_err(|e| format!("load requested source IDs failed: {e}"))?;
-    for id in requested_external {
-        if !changed_external.contains(&id) {
-            changed_external.push(id);
-        }
-    }
     eprintln!(
         "增量：{pages} 页 / {seen} 条，变化 {} 本",
         changed_external.len()
@@ -749,15 +650,6 @@ async fn cmd_incremental(args: &[String]) -> Result<(), String> {
     .map_err(|e| format!("fetch source details failed: {e}"))?;
     let conn =
         db::open(&db_path).map_err(|e| format!("reopen database after details failed: {e}"))?;
-    db::clear_source_refreshes(
-        &conn,
-        adapter.source_key(),
-        &requested
-            .iter()
-            .map(|(source_id, _)| *source_id)
-            .collect::<Vec<_>>(),
-    )
-    .map_err(|e| format!("clear source refreshes failed: {e}"))?;
     db::finish_sync_run(
         &conn,
         run,

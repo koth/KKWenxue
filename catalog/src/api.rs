@@ -580,17 +580,27 @@ async fn check_book_source(
                     "没有这本书",
                 )
             })?;
-        let candidate_ids = db::book_sources(&conn, book.id)
-            .map_err(CatalogError::db)?
-            .into_iter()
-            .filter(|binding| binding.source_key != source_key)
-            .map(|binding| binding.external_book_id)
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>();
+        let bindings = db::book_sources(&conn, book.id).map_err(CatalogError::db)?;
+        let candidate_ids = match bindings.iter().find(|b| b.source_key == source_key) {
+            Some(binding) => vec![binding.external_book_id.clone()],
+            None => bindings
+                .into_iter()
+                .filter(|b| b.binding_state == "confirmed" && !b.external_book_id.is_empty())
+                .map(|b| b.external_book_id)
+                .collect(),
+        };
         let base_url = db::get_source(&conn, &source_key)
             .map_err(CatalogError::db)?
+            .filter(|source| source.enabled)
             .map(|source| source.base_url)
-            .unwrap_or_else(|| adapter.base_url().to_string());
+            .ok_or_else(|| {
+                CatalogError::new(
+                    StatusCode::CONFLICT,
+                    "sources",
+                    "source_disabled",
+                    "当前来源已停用",
+                )
+            })?;
         (book, candidate_ids, base_url)
     };
 
@@ -641,7 +651,35 @@ async fn check_book_source(
             }
             _ => continue,
         };
-        matched = Some(detail);
+        let directory = crate::sources::complete_directory(
+            adapter.as_ref(),
+            detail,
+            adapter.next_directory_page(&body),
+            |path| {
+                let request = st
+                    .chapter_client
+                    .get(format!("{}{}", base_url.trim_end_matches('/'), path))
+                    .header("User-Agent", "shanye-catalog/0.2");
+                async move {
+                    let response = request.send().await.map_err(|e| e.to_string())?;
+                    Ok((
+                        response.status().as_u16(),
+                        response.url().to_string(),
+                        response.text().await.map_err(|e| e.to_string())?,
+                    ))
+                }
+            },
+        )
+        .await
+        .map_err(|_| {
+            CatalogError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sources",
+                "manifest_unavailable",
+                "无法获取完整目录，请稍后重试",
+            )
+        })?;
+        matched = Some(directory);
         break;
     }
 
@@ -658,14 +696,37 @@ async fn check_book_source(
     };
 
     let conn = st.db.lock().await;
-    db::upsert_source_detail(&conn, &source_key, &detail).map_err(CatalogError::db)?;
-    let _ = db::resolve_confirmed_source(
-        &conn,
-        book.id,
-        &source_key,
-        &detail.external_book_id,
-        "ui-check",
-    );
+    let existing = db::find_external_book(&conn, &source_key, &detail.external_book_id)
+        .map_err(CatalogError::db)?;
+    if existing.is_some_and(|b| {
+        b.book_id != book.id || matches!(b.binding_state.as_str(), "rejected" | "disabled")
+    }) {
+        return Err(CatalogError::new(
+            StatusCode::CONFLICT,
+            "sources",
+            "source_mismatch",
+            "该来源无法绑定到本书",
+        ));
+    }
+    let resolved =
+        db::upsert_source_detail(&conn, &source_key, &detail).map_err(|error| match error {
+            rusqlite::Error::InvalidQuery => CatalogError::new(
+                StatusCode::CONFLICT,
+                "sources",
+                "source_stale",
+                "当前来源的章节目录有冲突",
+            ),
+            other => CatalogError::db(other),
+        })?;
+    if resolved != book.id {
+        return Err(CatalogError::new(
+            StatusCode::CONFLICT,
+            "sources",
+            "source_unresolved",
+            "该来源尚未完成书籍匹配确认",
+        ));
+    }
+    published_source(&conn, book.id, &source_key, "sources")?;
     Ok(Json(json!({
         "bookId": book.id,
         "sourceKey": source_key,
@@ -914,15 +975,7 @@ fn book_source_items(
     let bindings = db::book_sources(conn, book_id)?;
     let registry = db::sources(conn)?;
     let metadata_matches = |binding: &db::BookSourceRow| {
-        expected_metadata.is_none_or(|(title, author)| {
-            let title_matches = title.is_empty()
-                || db::normalize_catalog_text(&binding.source_title)
-                    == db::normalize_catalog_text(title);
-            let author_matches = author.is_empty()
-                || db::normalize_catalog_text(&binding.source_author)
-                    == db::normalize_catalog_text(author);
-            title_matches && author_matches
-        })
+        expected_metadata.is_none_or(|(title, author)| source_matches(binding, title, author))
     };
     let mut by_key = bindings
         .into_iter()
@@ -1001,6 +1054,74 @@ fn book_source_items(
         item["isPreferred"] = json!(false);
     }
     Ok(items)
+}
+
+fn source_matches(source: &db::BookSourceRow, title: &str, author: &str) -> bool {
+    (title.is_empty()
+        || db::normalize_catalog_text(&source.source_title) == db::normalize_catalog_text(title))
+        && (author.is_empty()
+            || db::normalize_catalog_text(&source.source_author)
+                == db::normalize_catalog_text(author))
+}
+
+/// A version is publishable only if the corresponding manifest is publishable.
+/// Both endpoints read the binding, directory and revision in one SQLite snapshot.
+fn published_source(
+    conn: &rusqlite::Connection,
+    book_id: i64,
+    source_key: &str,
+    stage: &'static str,
+) -> Result<(db::BookSourceRow, i64), CatalogError> {
+    let book = db::get_book(conn, book_id)
+        .map_err(CatalogError::db)?
+        .ok_or_else(|| {
+            CatalogError::new(StatusCode::NOT_FOUND, stage, "book_not_found", "没有这本书")
+        })?;
+    let source = db::find_book_source(conn, book_id, source_key)
+        .map_err(CatalogError::db)?
+        .ok_or_else(|| {
+            CatalogError::new(
+                StatusCode::NOT_FOUND,
+                stage,
+                "source_not_bound",
+                "该来源未绑定到这本书",
+            )
+        })?;
+    let conflict = |code, message| CatalogError::new(StatusCode::CONFLICT, stage, code, message);
+    if !db::get_source(conn, source_key)
+        .map_err(CatalogError::db)?
+        .is_some_and(|s| s.enabled)
+    {
+        return Err(conflict("source_disabled", "当前来源已停用"));
+    }
+    if source.binding_state == "stale" {
+        return Err(conflict(
+            "source_stale",
+            "当前来源的章节目录有冲突，暂时无法更新",
+        ));
+    }
+    if source.binding_state != "confirmed" {
+        return Err(conflict("source_unresolved", "该来源尚未完成书籍匹配确认"));
+    }
+    if !source_matches(&source, &book.title, &book.author) {
+        return Err(conflict("source_mismatch", "当前来源的书名或作者不匹配"));
+    }
+    if db::source_has_ambiguity(conn, book_id, source_key).map_err(CatalogError::db)? {
+        return Err(conflict(
+            "chapter_ambiguous",
+            "该来源章节目录存在歧义，暂不能发布",
+        ));
+    }
+    let count = db::source_chapter_count(conn, book_id, source_key).map_err(CatalogError::db)?;
+    if count == 0 {
+        return Err(CatalogError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            stage,
+            "manifest_unavailable",
+            "该来源章节目录暂不可用，请稍后重试",
+        ));
+    }
+    Ok((source, count))
 }
 
 async fn manifest(
@@ -1114,15 +1235,16 @@ async fn legacy_manifest(
     params: &ManifestParams,
     headers: HeaderMap,
 ) -> Result<Response, CatalogError> {
-    let conn = st.db.lock().await;
-    if db::source_has_ambiguity(&conn, binding.book_id, &binding.source_key)
-        .map_err(CatalogError::db)?
-    {
+    let db = st.db.lock().await;
+    let conn = db.unchecked_transaction().map_err(CatalogError::db)?;
+    let (current, chapter_count) =
+        published_source(&conn, binding.book_id, &binding.source_key, "manifest")?;
+    if current.external_book_id != legacy_book_id.to_string() {
         return Err(CatalogError::new(
             StatusCode::CONFLICT,
             "manifest",
-            "chapter_ambiguous",
-            "该来源章节目录存在歧义，暂不能发布",
+            "source_mismatch",
+            "来源绑定已变化",
         ));
     }
     let limit = params.limit.unwrap_or(100).clamp(1, 500);
@@ -1134,16 +1256,6 @@ async fn legacy_manifest(
         params.cursor,
     )
     .map_err(CatalogError::db)?;
-    let chapter_count = db::source_chapter_count(&conn, binding.book_id, &binding.source_key)
-        .map_err(CatalogError::db)?;
-    if chapter_count == 0 {
-        return Err(CatalogError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "manifest",
-            "manifest_unavailable",
-            "章节目录暂不可用，请稍后重试",
-        ));
-    }
     let revision = db::source_manifest_revision(&conn, binding.book_id, &binding.source_key)
         .map_err(CatalogError::db)?;
     // An old client may send its pre-migration catalog-v2 revision here.  It
@@ -1221,56 +1333,12 @@ async fn source_manifest(
     params: &ManifestParams,
     headers: HeaderMap,
 ) -> Result<Response, CatalogError> {
-    let conn = st.db.lock().await;
-    let _book = db::get_book(&conn, id)
-        .map_err(CatalogError::db)?
-        .ok_or_else(|| {
-            CatalogError::new(
-                StatusCode::NOT_FOUND,
-                "manifest",
-                "book_not_found",
-                "没有这本书",
-            )
-        })?;
-    let source = db::find_book_source(&conn, id, source_key)
-        .map_err(CatalogError::db)?
-        .ok_or_else(|| {
-            CatalogError::new(
-                StatusCode::NOT_FOUND,
-                "manifest",
-                "source_not_bound",
-                "该来源未绑定到这本书",
-            )
-        })?;
-    if source.binding_state != "confirmed" {
-        return Err(CatalogError::new(
-            StatusCode::CONFLICT,
-            "manifest",
-            "source_unresolved",
-            "该来源尚未完成书籍匹配确认",
-        ));
-    }
-    if db::source_has_ambiguity(&conn, id, source_key).map_err(CatalogError::db)? {
-        return Err(CatalogError::new(
-            StatusCode::CONFLICT,
-            "manifest",
-            "chapter_ambiguous",
-            "该来源章节目录存在歧义，暂不能发布",
-        ));
-    }
+    let db = st.db.lock().await;
+    let conn = db.unchecked_transaction().map_err(CatalogError::db)?;
+    let (source, chapter_count) = published_source(&conn, id, source_key, "manifest")?;
     let limit = params.limit.unwrap_or(100).clamp(1, 500);
     let items = db::source_chapters(&conn, id, source_key, limit, params.cursor)
         .map_err(CatalogError::db)?;
-    let chapter_count =
-        db::source_chapter_count(&conn, id, source_key).map_err(CatalogError::db)?;
-    if chapter_count == 0 {
-        return Err(CatalogError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "manifest",
-            "manifest_unavailable",
-            "该来源章节目录暂不可用，请稍后重试",
-        ));
-    }
     let revision = db::source_manifest_revision(&conn, id, source_key).map_err(CatalogError::db)?;
     if params.revision.as_deref().is_some_and(|r| r != revision) {
         return Err(CatalogError::new(
@@ -1416,76 +1484,100 @@ async fn version(
     State(st): State<AppState>,
     Path(id): Path<i64>,
     Query(selection): Query<SourceSelect>,
-) -> ApiResult {
+) -> Result<Json<Value>, CatalogError> {
     let conn = st.db.lock().await;
-    let Some(book) = db::get_book(&conn, id).map_err(db_err)? else {
-        if let Some(binding) = legacy_binding(&conn, id).map_err(db_err)? {
-            let chapter_count =
-                db::source_chapter_count(&conn, binding.book_id, &binding.source_key)
-                    .map_err(db_err)?;
-            let remote_revision =
-                db::source_manifest_revision(&conn, binding.book_id, &binding.source_key)
-                    .map_err(db_err)?;
-            let refresh_queued =
-                !db::is_source_recent_update(&conn, binding.book_source_id).map_err(db_err)?;
-            let logical = db::get_book(&conn, binding.book_id)
-                .map_err(db_err)?
-                .ok_or((StatusCode::NOT_FOUND, "没有这本书".into()))?;
-            return Ok(Json(json!({
-                "bookId": id,
-                "externalBookId": binding.external_book_id,
-                "latestChapterId": binding.latest_external_chapter_id
-                    .as_deref()
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .unwrap_or_default(),
-                "chapterCount": chapter_count,
-                "remoteRevision": remote_revision,
-                "lastUpdateAt": binding.last_update_at,
-                "latestChapter": logical.latest_chapter,
-                "refreshQueued": refresh_queued
-            })));
-        }
-        return Err((StatusCode::NOT_FOUND, "没有这本书".into()));
+    let snapshot = conn.unchecked_transaction().map_err(CatalogError::db)?;
+    let book = db::get_book(&snapshot, id).map_err(CatalogError::db)?;
+    let selected = selection.source.as_deref().filter(|key| !key.is_empty());
+    let missing = || {
+        CatalogError::new(
+            StatusCode::NOT_FOUND,
+            "version",
+            "book_not_found",
+            "没有这本书",
+        )
     };
-    if let Some(source_key) = selection
-        .source
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        let source = db::find_book_source(&conn, id, source_key)
-            .map_err(db_err)?
-            .ok_or((StatusCode::NOT_FOUND, "该来源未绑定到这本书".into()))?;
-        let recent = db::is_source_recent_update(&conn, source.book_source_id).map_err(db_err)?;
-        if !recent {
-            db::request_source_refresh(&conn, source.book_source_id).map_err(db_err)?;
+    let source = if book.is_none() {
+        // When an old external ID is supplied, never resolve it on a different site.
+        let binding = match selected {
+            Some(key) => db::find_external_book(&snapshot, key, &id.to_string()),
+            None => legacy_binding(&snapshot, id),
+        }
+        .map_err(CatalogError::db)?
+        .ok_or_else(missing)?;
+        Some((binding.book_id, binding.source_key))
+    } else {
+        selected.map(|key| (id, key.to_owned()))
+    };
+    if let Some((book_id, key)) = source {
+        let (binding, count) = match published_source(&snapshot, book_id, &key, "version") {
+            Ok(value) => value,
+            Err(error) => {
+                // Let a subsequent complete fetch repair a stale directory, but
+                // never report its unverified rows as available chapters.
+                if matches!(
+                    error.code,
+                    "source_stale" | "chapter_ambiguous" | "manifest_unavailable"
+                ) {
+                    if let Some(source) =
+                        db::find_book_source(&snapshot, book_id, &key).map_err(CatalogError::db)?
+                    {
+                        drop(snapshot);
+                        let _ = db::request_source_refresh(&conn, source.book_source_id);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let revision =
+            db::source_manifest_revision(&snapshot, book_id, &key).map_err(CatalogError::db)?;
+        let (latest_id, latest_title): (String, String) = snapshot
+            .query_row(
+                "SELECT external_chapter_id,source_title FROM source_chapters
+             WHERE book_source_id=?1 ORDER BY ordinal DESC LIMIT 1",
+                params![binding.book_source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(CatalogError::db)?;
+        let recent = db::is_source_recent_update(&snapshot, binding.book_source_id)
+            .map_err(CatalogError::db)?;
+        let pending: bool = snapshot
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM source_refresh_requests WHERE book_source_id=?1)",
+                params![binding.book_source_id],
+                |r| r.get(0),
+            )
+            .map_err(CatalogError::db)?;
+        drop(snapshot);
+        if !recent && !pending {
+            db::request_source_refresh(&conn, binding.book_source_id).map_err(CatalogError::db)?;
         }
         return Ok(Json(json!({
             "bookId": id,
-            "sourceKey": source_key,
-            "externalBookId": source.external_book_id,
-            "latestChapterId": source.latest_external_chapter_id
-                .as_deref()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or_default(),
-            "chapterCount": db::source_chapter_count(&conn,id,source_key).map_err(db_err)?,
-            "remoteRevision": db::source_manifest_revision(&conn,id,source_key).map_err(db_err)?,
-            "lastUpdateAt": source.last_update_at,
-            "latestChapter": book.latest_chapter,
-            "refreshQueued": !recent
+            "sourceKey": key,
+            "externalBookId": binding.external_book_id,
+            "latestChapterId": latest_id.parse::<i64>().unwrap_or_default(),
+            "chapterCount": count,
+            "remoteRevision": revision,
+            "lastUpdateAt": binding.last_update_at,
+            "latestChapter": latest_title,
+            "refreshQueued": pending || !recent
         })));
     }
-    let recent = db::is_recent_update(&conn, id).map_err(db_err)?;
+    let book = book.ok_or_else(missing)?;
+    drop(snapshot);
+    let recent = db::is_recent_update(&conn, id).map_err(CatalogError::db)?;
     if !recent {
         // A per-book version check is also a freshness hint. Queue a detail
         // fetch for the next incremental run when this book was not observed
         // in the rolling recent-updates window.
-        db::request_refresh(&conn, id).map_err(db_err)?;
+        db::request_refresh(&conn, id).map_err(CatalogError::db)?;
     }
     Ok(Json(json!({
         "bookId": book.id,
         "latestChapterId": book.latest_chapter_id,
-        "chapterCount": db::chapter_count(&conn,id).map_err(db_err)?,
-        "remoteRevision": db::manifest_revision(&conn,id).map_err(db_err)?,
+        "chapterCount": db::chapter_count(&conn,id).map_err(CatalogError::db)?,
+        "remoteRevision": db::manifest_revision(&conn,id).map_err(CatalogError::db)?,
         "lastUpdateAt": book.last_update_at,
         "latestChapter": book.latest_chapter,
         "refreshQueued": !recent
@@ -3336,6 +3428,173 @@ mod tests {
                 .unwrap();
             assert_eq!(task["id"], "replacement");
         }
+    }
+
+    #[tokio::test]
+    async fn source_check_loads_all_pages_for_the_actual_bound_external_id() {
+        let source = Router::new()
+            .route("/407/", get(|| async { r#"
+                <h1><a href="/407/">测试书</a></h1>
+                <div class="itemtxt"><p><a>作者：作者</a></p><ul><li><a href="/407/3.html">第三章</a></li></ul></div>
+                <div id="list"><a href="/407/1.html">第一章</a><a href="/407/2.html">第二章</a></div>
+                <a href="/407/p-2.html">下一页</a>"# }))
+            .route("/407/p-2.html", get(|| async { r#"
+                <h1><a href="/407/">测试书</a></h1><p><a>作者：作者</a></p>
+                <div id="list"><a href="/407/2.html">第二章</a><a href="/407/3.html">第三章</a></div>"# }));
+        let st = start_mock(source).await;
+        {
+            let conn = st.db.lock().await;
+            db::init(&conn).unwrap();
+            db::ensure_source(&conn, "sudugu520", "测试", &st.relay_url, 20).unwrap();
+            conn.execute(
+                "INSERT INTO books(id,title,author,canonical_title,canonical_author)
+                VALUES(7680,'测试书','作者','测试书','作者')",
+                [],
+            )
+            .unwrap();
+            db::ensure_book_source(&conn, 7680, "suduguu", "203", "测试书", "作者", "confirmed")
+                .unwrap();
+            db::ensure_book_source(
+                &conn,
+                7680,
+                "sudugu520",
+                "407",
+                "测试书",
+                "作者",
+                "candidate",
+            )
+            .unwrap();
+        }
+        let result = check_book_source(
+            State(st.clone()),
+            Path(7680),
+            Json(SourceSelect {
+                source: Some("sudugu520".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.0["state"], "confirmed");
+        let conn = st.db.lock().await;
+        let chapters = db::source_chapters(&conn, 7680, "sudugu520", 10, None).unwrap();
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[2]["index"], 2);
+        assert_eq!(chapters[2]["title"], "第三章");
+    }
+
+    #[tokio::test]
+    async fn version_only_reports_the_selected_publishable_directory() {
+        let st = start_mock(Router::new()).await;
+        {
+            let conn = st.db.lock().await;
+            db::init(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO books(id,title,author,latest_chapter)
+                VALUES(7680,'噩梦使徒','温柔劝睡师','第1303章 监控')",
+                [],
+            )
+            .unwrap();
+            let current = db::ensure_book_source(
+                &conn,
+                7680,
+                "suduguu",
+                "203",
+                "噩梦使徒",
+                "温柔劝睡师",
+                "confirmed",
+            )
+            .unwrap();
+            let stale = db::ensure_book_source(
+                &conn,
+                7680,
+                "sudugu520",
+                "407",
+                "噩梦使徒",
+                "温柔劝睡师",
+                "stale",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO source_chapters(book_source_id,external_chapter_id,ordinal,source_title)
+                VALUES(?1,'4882496',0,'第1289章 为师有三策')", [current]).unwrap();
+            conn.execute(
+                "WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<3166)
+                INSERT INTO source_chapters(book_source_id,external_chapter_id,ordinal,source_title)
+                SELECT ?1,CAST(n AS TEXT),n%1310,'历史章节' FROM seq",
+                [stale],
+            )
+            .unwrap();
+        }
+        let api = start_mock(router(st.clone())).await;
+        let base = format!("{}/v1/catalog/books", api.relay_url);
+        for (state, code) in [
+            ("stale", "source_stale"),
+            ("candidate", "source_unresolved"),
+            ("confirmed", "chapter_ambiguous"),
+        ] {
+            st.db
+                .lock()
+                .await
+                .execute(
+                    "UPDATE book_sources SET binding_state=?1 WHERE source_key='sudugu520'",
+                    [state],
+                )
+                .unwrap();
+            for path in ["version", "manifest"] {
+                let response = api
+                    .relay_client
+                    .get(format!("{base}/7680/{path}?source=sudugu520"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let error = response.json::<Value>().await.unwrap();
+                assert_eq!(error["code"], code);
+                assert_eq!(error["stage"], path);
+                assert!(error.get("chapterCount").is_none());
+            }
+        }
+        for id in [7680, 203] {
+            let version = api
+                .relay_client
+                .get(format!("{base}/{id}/version?source=suduguu"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(version["bookId"], id);
+            assert_eq!(version["latestChapter"], "第1289章 为师有三策");
+            assert_eq!(version["latestChapterId"], 4882496);
+            assert_eq!(version["chapterCount"], 1);
+            assert_eq!(version["refreshQueued"], true);
+            let manifest = api
+                .relay_client
+                .get(format!("{base}/{id}/manifest?source=suduguu"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(version["remoteRevision"], manifest["revision"]);
+        }
+        let wrong_source = api
+            .relay_client
+            .get(format!("{base}/203/version?source=sudugu520"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_source.status(), StatusCode::NOT_FOUND);
+        let conn = st.db.lock().await;
+        assert_eq!(
+            db::pending_source_refreshes(&conn, "suduguu", 10).unwrap(),
+            ["203"]
+        );
+        assert_eq!(
+            db::pending_source_refreshes(&conn, "sudugu520", 10).unwrap(),
+            ["407"]
+        );
     }
 
     #[tokio::test]

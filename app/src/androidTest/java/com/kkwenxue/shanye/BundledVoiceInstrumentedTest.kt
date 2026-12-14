@@ -11,6 +11,34 @@ import java.security.MessageDigest
 @RunWith(AndroidJUnit4::class)
 class BundledVoiceInstrumentedTest {
     @Test
+    fun qingnianUsesNewReferenceAndCodes() {
+        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        val voices = JSONObject(assets.open("voices/voices.json").bufferedReader().use { it.readText() })
+            .getJSONArray("voices")
+        val voice = (0 until voices.length()).map { voices.getJSONObject(it) }.single { it.getString("name") == "青年说书人" }
+        assertEquals("clone:nianqingshuoshuren-zonos3-v3", voice.getString("speaker"))
+        val reference = assets.open("voices/青年说书人.txt").bufferedReader().use { it.readText().trim() }
+        assertEquals(reference, voice.getString("reference_text"))
+        val bytes = assets.open(voice.getString("codes_path")).use { it.readBytes() }
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        assertEquals("cac150cf93d8918f1897fb3b4ae5ddb5ef6731fec5693e79e5ee255096fadfce", sha)
+    }
+
+    @Test
+    fun liluoUsesRenGong2Reference() {
+        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        val voices = JSONObject(assets.open("voices/voices.json").bufferedReader().use { it.readText() })
+            .getJSONArray("voices")
+        val voice = (0 until voices.length()).map { voices.getJSONObject(it) }.single { it.getString("name") == "利落说书人" }
+        assertEquals("clone:liluoshuoshuren-zonos3-v2", voice.getString("speaker"))
+        val reference = assets.open("voices/任公2.txt").bufferedReader().use { it.readText().trim() }
+        assertEquals(reference, voice.getString("reference_text"))
+        val bytes = assets.open(voice.getString("codes_path")).use { it.readBytes() }
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        assertEquals("fee515243b62274f617325252cbebc96b82165aa448675c53538bb1b3d8d8ea9", sha)
+    }
+
+    @Test
     fun xinPaiVoiceRegistryAndAsciiAssetAreReadableOnAndroid() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val registry = JSONObject(

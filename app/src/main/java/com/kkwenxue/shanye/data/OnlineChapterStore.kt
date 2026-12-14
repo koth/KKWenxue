@@ -38,6 +38,16 @@ internal fun Book.findChapter(ref: Chapter): Int =
     chapters.indexOfFirst { it.id == ref.id }.takeIf { it >= 0 }
         ?: chapters.indices.singleOrNull { chapters[it].title == ref.title } ?: -1
 
+internal fun Book.withManifest(manifest: CatalogManifest, sourceKey: String?): Book = copy(
+    chapters = manifest.chapters.map { ref ->
+        Chapter("online:catalog:$catalogBookId:chapter:${ref.chapterId}", ref.title, "", ref.bodySha256)
+    },
+    subtitle = "${manifest.chapters.size} 章 · 在线目录",
+    activeRevision = manifest.revision,
+    remoteLatestVersion = manifest.revision,
+    remoteSource = sourceKey ?: remoteSource
+)
+
 internal fun Book.hasSameChapterManifest(other: Book): Boolean =
     activeRevision == other.activeRevision && catalogSourceKey == other.catalogSourceKey &&
         chapters.size == other.chapters.size && chapters.indices.all { index ->
@@ -107,15 +117,7 @@ class OnlineChapterStore internal constructor(
             if (current != null && !current.hasSameChapterManifest(book)) return@withLock current
             if (!force && unchangedManifests.get(snapshotKey) != null) return@withLock current ?: book
             val manifest = runInterruptible(Dispatchers.IO) { client.completeManifest(catalogBookId, sourceKey) }
-            val updated = (current ?: book).copy(
-                chapters = manifest.chapters.map { ref ->
-                    Chapter("online:catalog:$catalogBookId:chapter:${ref.chapterId}", ref.title, "", ref.bodySha256)
-                },
-                subtitle = "${manifest.chapters.size} 章 · 在线目录",
-                activeRevision = manifest.revision,
-                remoteLatestVersion = manifest.revision,
-                remoteSource = sourceKey ?: book.remoteSource
-            )
+            val updated = (current ?: book).withManifest(manifest, sourceKey)
             val result = runInterruptible(Dispatchers.IO) {
                 BookDatabase(context).use { it.saveRefreshedManifest(current ?: book, updated) }
             }

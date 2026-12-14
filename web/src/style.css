@@ -869,6 +869,13 @@ h1 > span {
   font-size: 11px;
   color: #606953;
 }
+.preview-excerpt {
+  display: block;
+  margin-top: 8px;
+  color: #606953;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
 .voice-card {
   display: flex;
   gap: 12px;

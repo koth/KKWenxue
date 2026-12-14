@@ -38,11 +38,12 @@ private data class SynthesisVoice(val id: String, val name: String, val custom: 
 private data class SynthesisEngine(val id: String, val name: String)
 
 private val NarratorVoices = listOf(
+    SynthesisVoice(SynthesisPayload.SHUOSHUREN3_VOICE_ID, "说书人3 · 服务器预置", custom = true),
     SynthesisVoice(SynthesisPayload.XINPAI_VOICE_ID, "新派说书人 · 服务器预置", custom = true),
     SynthesisVoice("clone-linchuan-zonos3-v1", "林川 · 克隆音色", custom = true),
     SynthesisVoice("clone-shuoshuxiansheng-zonos3-v2", "说书先生 · 服务器预置", custom = true),
-    SynthesisVoice("clone-nianqingshuoshuren-zonos3-v2", "青年说书人 · 服务器预置", custom = true),
-    SynthesisVoice("clone-liluoshuoshuren-zonos3-v1", "利落说书人 · 服务器预置", custom = true),
+    SynthesisVoice(SynthesisPayload.QINGNIAN_VOICE_ID, "青年说书人 · 服务器预置", custom = true),
+    SynthesisVoice(SynthesisPayload.LILUO_VOICE_ID, "利落说书人 · 服务器预置", custom = true),
     SynthesisVoice(SynthesisPayload.GANLIAN_VOICE_ID, "干练说书人 · 服务器预置", custom = true)
 )
 
@@ -68,7 +69,7 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
     var initialized by remember { mutableStateOf(false) }
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val shelfBooks = availableBooks.ifEmpty { Library.books.toList() }
-    var selectedBookId by rememberSaveable { mutableStateOf(book?.id ?: shelfBooks.firstOrNull()?.id.orEmpty()) }
+    var selectedBookId by rememberSaveable(book?.id) { mutableStateOf(book?.id ?: shelfBooks.firstOrNull()?.id.orEmpty()) }
     val activeBookId = selectedBookId.takeIf { id -> shelfBooks.any { it.id == id } }
         ?: book?.id?.takeIf { id -> shelfBooks.any { it.id == id } }
         ?: shelfBooks.firstOrNull()?.id.orEmpty()
@@ -100,8 +101,6 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
     var voiceMenu by remember { mutableStateOf(false) }
     var engineMenu by remember { mutableStateOf(false) }
     var speedMenu by remember { mutableStateOf(false) }
-    var taskBookMenu by remember { mutableStateOf(false) }
-    var taskBookFilterId by rememberSaveable { mutableStateOf("") }
     var tasks by remember { mutableStateOf<List<SavedSynthesis>>(emptyList()) }
     var pending by remember { mutableStateOf<List<PendingSynthesis>>(emptyList()) }
     var cursor by remember { mutableStateOf<Long?>(null) }
@@ -141,13 +140,8 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
         }
     }
     LaunchedEffect(Unit) {
-        selectedVoiceId = when (val restored = selectedVoiceId) {
-            "clone-shuoshuren-zonos3-v1", "clone-shuoshuxiansheng-zonos3-v1" ->
-                "clone-shuoshuxiansheng-zonos3-v2"
-            "clone-nianqingshuoshuren-zonos3-v1", "clone-nianqingshuoshuren2-zonos3-v1" ->
-                "clone-nianqingshuoshuren-zonos3-v2"
-            else -> restored?.takeIf { id -> SynthesisVoices.any { it.id == id } }
-        }
+        selectedVoiceId = selectedVoiceId?.let(SynthesisPayload::currentVoiceId)
+            ?.takeIf { id -> SynthesisVoices.any { it.id == id } }
         try { connection = withContext(Dispatchers.IO) { repository.settings.load() } }
         catch (_: Exception) { networkError = "服务器设置无法读取，请重新填写接入凭据" }
         initialized = true
@@ -355,7 +349,10 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                 // synthesis yet is still available as a filter and shows an
                 // honest empty state instead of disappearing from the menu.
                 val localTaskBooks = shelfBooks
-                val activeTaskBookFilter = taskBookFilterId.takeIf { id -> localTaskBooks.any { it.id == id } }.orEmpty()
+                var taskBookMenu by remember { mutableStateOf(false) }
+                var taskBookFilterId by rememberSaveable(selectedBook.id) { mutableStateOf(selectedBook.id) }
+                val activeTaskBookFilter = taskBookFilterId.takeIf { id -> id.isEmpty() || localTaskBooks.any { it.id == id } }
+                    ?: selectedBook.id
                 val visiblePending = pending.filter { item ->
                     item.bookId.isNotBlank() && localTaskBooks.any { it.id == item.bookId } &&
                         (activeTaskBookFilter.isBlank() || item.bookId == activeTaskBookFilter)

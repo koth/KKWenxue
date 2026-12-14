@@ -2,9 +2,11 @@
 
 本地 React 页面与 Python 启动器只读加载本地阅读器 SQLite；提交选中章节后，经复用的 SSH 隧道发送到 FastAPI，GPU worker 合成，CPU 导出器生成音频。
 
-正式合成默认使用 ZONOS3-Mini 的原生 C++ / GGML CUDA 引擎，提供林川、说书先生、青年说书人、利落说书人和干练说书人预置音色；ZONOS3 默认利落说书人，OmniVoice 默认说书先生，用户显式选择的其他音色不会因切换引擎被覆盖。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
+正式合成支持 ZONOS3-Mini 和 OmniVoice 双引擎，提供林川、说书先生、青年说书人、利落说书人、干练说书人、新派说书人和说书人3预置音色；ZONOS3 默认新派说书人，OmniVoice 默认青年说书人（v3），用户显式选择的其他音色不会因切换引擎被覆盖。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
 
-服务端也支持离线 OmniVoice。GPU worker 会使用独立的 `.omnivoice-venv` 常驻进程加载 `k2-fsa/OmniVoice`，不访问外网；如果把 `SHANYE_TTS_ENGINE` 设置为 `omnivoice-0.2.1-cuda`，它会成为默认引擎，工作台仍可为单次任务选择另一套已就绪的引擎。通过 `SHANYE_OMNIVOICE_PYTHON`、`SHANYE_OMNIVOICE_MODEL_PATH` 指定本地环境和模型目录；默认分别为 `/home/jetson/workspace/shanye-tts-service/.omnivoice-venv/bin/python` 与 `/home/jetson/workspace/omnivoice-model`。`SHANYE_OMNIVOICE_STEPS=16` 为默认步数，设为 32 可换取更高质量；Jetson Orin Nano 8GB 使用 `SHANYE_OMNIVOICE_BATCH_SIZE=1` 避免首次声线编码与合成峰值 OOM，大显存主机才可调为 2；`SHANYE_OMNIVOICE_FLASHINFER=1` 在环境具备 FlashInfer 时启用加速，缺少依赖会自动回退；8GB Jetson 的 `SHANYE_OMNIVOICE_CUDA_GRAPH_BUCKETS=16` 使用单一时长桶，避免按文本长度无限缓存 Graph，超出桶的片段自动回退到非 Graph 路径。参考音频 prompt 在常驻进程内按音色缓存，避免每个分段重复编码；Jetson 默认 `SHANYE_OMNIVOICE_AUDIO_TOKENIZER_DEVICE=cpu`，将声线编码和音频解码移出 CUDA 分配器。启用 FlashInfer 时运行 `SHANYE_OMNIVOICE_FLASHINFER=1 bash server/setup_omnivoice.sh`，会安装 Jetson 兼容版本、固定 revision 的上游接入模块及用户态 CURAND 头文件。
+服务端也支持离线 OmniVoice。GPU worker 会使用独立的 `.omnivoice-venv` 常驻进程加载 `k2-fsa/OmniVoice`，不访问外网；如果把 `SHANYE_TTS_ENGINE` 设置为 `omnivoice-0.2.1-cuda`，它会成为默认引擎，工作台仍可为单次任务选择另一套已就绪的引擎。通过 `SHANYE_OMNIVOICE_PYTHON`、`SHANYE_OMNIVOICE_MODEL_PATH` 指定本地环境和模型目录；默认分别为 `/home/nvidia/workspace/shanye-tts-service/.omnivoice-venv/bin/python` 与 `/home/nvidia/workspace/omnivoice-model`。`SHANYE_OMNIVOICE_STEPS=16` 为默认步数，设为 32 可换取更高质量；Jetson Orin Nano 8GB 使用 `SHANYE_OMNIVOICE_BATCH_SIZE=1` 避免首次声线编码与合成峰值 OOM，大显存主机才可调为 2；`SHANYE_OMNIVOICE_FLASHINFER=1` 在环境具备 FlashInfer 时启用加速，缺少依赖会自动回退；8GB Jetson 的 `SHANYE_OMNIVOICE_CUDA_GRAPH_BUCKETS=16` 使用单一时长桶，避免按文本长度无限缓存 Graph，超出桶的片段自动回退到非 Graph 路径。参考音频 prompt 在常驻进程内按音色缓存，避免每个分段重复编码；Jetson 默认 `SHANYE_OMNIVOICE_AUDIO_TOKENIZER_DEVICE=cpu`，将声线编码和音频解码移出 CUDA 分配器。启用 FlashInfer 时运行 `SHANYE_OMNIVOICE_FLASHINFER=1 bash server/setup_omnivoice.sh`，会安装 Jetson 兼容版本、固定 revision 的上游接入模块及用户态 CURAND 头文件。
+
+Orin NX 16 GB 部署在 GPU worker 的 systemd `[Service]` 段设置 `Environment=TORCH_BLAS_PREFER_CUBLASLT=1`。OmniVoice 保留参考音频编码的 cuDNN 设置，在生成变长分句时跳过逐个长度的卷积算法试选。
 
 GPU 主机可先运行 `bash server/setup_omnivoice.sh` 创建独立环境并离线准备模型；Jetson/CUDA 的 `torch`、`torchaudio` 需先按当前 JetPack/CUDA 版本安装，再安装 `server/requirements-omnivoice.txt`。切换 `service.env` 后重启 `shanye-tts-gpu.service`；引擎或 inference revision 升级时还必须同时重启 `shanye-tts-api.service` 和 `shanye-tts-relay-worker.service`，避免中转进程继续创建旧 revision 快照。API 的 `/api/v1/voices` 和健康状态会显示当前引擎；未切换时现有 ZONOS3 任务和默认行为不变。
 
@@ -18,9 +20,9 @@ GPU 主机可先运行 `bash server/setup_omnivoice.sh` 创建独立环境并离
 
 已排队的 `zonos-native-laci-bounded160-v1` 任务及其失败项重试仍使用原规则。两种策略的音频缓存不混用；如需用新规则重合成旧片段，请新建合成任务。
 
-默认启用 `sensevoice-tolerant-coverage-v3` 宽容内容校验：CPU 常驻 SenseVoice INT8 识别整个原文片段，按读音与数字值粗查。个别错字、小幅漏字、数字或英文尾缀的识别差异直接通过并记录警告；仅明显漏掉较长内容、整段偏离或大量增词才拒绝。有效音频不再在引擎内部额外生成第二份，异常交给有限片段预算。已排队的 v2 配置也按宽容策略执行，并在 execution 中分别记录原请求策略和实际策略。校验器超时或缺失仍视为服务故障。历史任务快照及音频不覆盖；该策略优先保证连贯收听，不保证逐字准确。
+部署模板默认启用 `sensevoice-tolerant-coverage-v3` 宽容内容校验。当前 Orin NX 生产配置为 `SHANYE_SPEECH_VERIFY=0`。启用校验时，CPU 常驻 SenseVoice INT8 识别整个原文片段，按读音与数字值粗查。个别错字、小幅漏字、数字或英文尾缀的识别差异直接通过并记录警告；仅明显漏掉较长内容、整段偏离或大量增词才拒绝。有效音频不再在引擎内部额外生成第二份，异常交给有限片段预算。已排队的 v2 配置也按宽容策略执行，并在 execution 中分别记录原请求策略和实际策略。校验器超时或缺失仍视为服务故障。历史任务快照及音频不覆盖；该策略优先保证连贯收听，不保证逐字准确。
 
-校验使用独立 Python 3.11 环境 `/home/jetson/workspace/shanye-tts-service/.qa-venv`，依赖见 `server/requirements-qa.txt`。[SenseVoice INT8 固定模型](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/6a65851692da9706cbddfac66ea9b96ebb1dee21) 的 `model.int8.onnx` 和 `tokens.txt` 位于 `/home/jetson/workspace/sensevoice-int8-20240717/`。配置 `SHANYE_SPEECH_VERIFY=1`、`SHANYE_SPEECH_VERIFY_PYTHON` 和 `SHANYE_SPEECH_VERIFY_MODEL`；CPU 识别进程由 GPU worker 按需启动并复用，无需另建 systemd unit。关闭校验仅用于隔离对照测试。
+校验使用独立 Python 3.11 环境 `/home/nvidia/workspace/shanye-tts-service/.qa-venv`，依赖见 `server/requirements-qa.txt`。[SenseVoice INT8 固定模型](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/6a65851692da9706cbddfac66ea9b96ebb1dee21) 的 `model.int8.onnx` 和 `tokens.txt` 位于 `/home/nvidia/workspace/sensevoice-int8-20240717/`。配置 `SHANYE_SPEECH_VERIFY=1`、`SHANYE_SPEECH_VERIFY_PYTHON` 和 `SHANYE_SPEECH_VERIFY_MODEL`；CPU 识别进程由 GPU worker 按需启动并复用，无需另建 systemd unit。
 
 ## 本地启动
 
@@ -38,7 +40,7 @@ uv pip sync --python .venv/bin/python server/requirements-dev-lock.txt
 
 只使用本机书库和离线试听时，运行 `.venv/bin/python -m local.launcher --offline --open`。`--offline` 会关闭 SSH 连接和后台重试。
 
-页面是 `http://127.0.0.1:17861`，SSH 转发使用本地 `17860`。远程请求共享一个转发，底层 OpenSSH 共享控制连接。默认连接 `jetson@192.168.3.33`；密钥由 OpenSSH 处理，浏览器只拿短期本地会话凭据。启动器关闭不取消服务器任务。
+页面是 `http://127.0.0.1:17861`，SSH 转发使用本地 `17860`。远程请求共享一个转发，底层 OpenSSH 共享控制连接。默认连接 `nvidia@192.168.3.177`；密钥由 OpenSSH 处理，浏览器只拿短期本地会话凭据。启动器关闭不取消服务器任务。
 
 端口冲突时显式设置 `--port`、`--tunnel-port`；远端端口可用 `--remote-port` 调整。已有隧道仅在持有服务凭据且健康校验匹配时复用，不终止无关进程。服务凭据通过 SSH 从远端 `--remote-state` 读取，不写进 URL。Windows 使用 `.venv/Scripts/python.exe`，Linux/macOS 使用 `.venv/bin/python`。
 
@@ -46,24 +48,24 @@ uv pip sync --python .venv/bin/python server/requirements-dev-lock.txt
 
 ## 服务器部署
 
-当前后端为 `jetson@192.168.3.33`（JetPack 6.2，15W 档）。完整切换及实测见 [迁移验收](../reviews/jetson-server-migration-20261115/README.md)。
+当前合成服务器为 `nvidia@192.168.3.177`（Jetson Orin NX）。服务端默认引擎为 OmniVoice，使用 32 步、batch 1 和 CUDA 音频分词器，启用 FlashInfer，关闭 CUDA Graph。工作台和 `local.pull_book` 共用 SSH 地址和状态目录，可用 `--host` 和 `--remote-state` 覆盖。
 
 当前使用：
 
 | 用途 | 位置 |
 | --- | --- |
-| 服务代码 | `/home/jetson/workspace/shanye-tts-service/app` |
-| 独立 API/CPU 环境 | `/home/jetson/workspace/shanye-tts-service/.api-venv` |
-| 正式服务库 / 凭据 | `/home/jetson/.local/share/shanye-tts` |
-| 正式音频 | `/home/jetson/workspace/shanye-tts-service/audio` |
-| 环境配置 | `/home/jetson/workspace/shanye-tts-service/service.env` |
-| ZONOS3 原生引擎与 GGUF 模型 | `/home/jetson/workspace/zonos3-mini` |
-| 预编码音色 | `/home/jetson/workspace/shanye-tts-service/audio/zonos3-voices` |
-| CPU 内容校验环境 | `/home/jetson/workspace/shanye-tts-service/.qa-venv` |
+| 服务代码 | `/home/nvidia/workspace/shanye-tts-service/app` |
+| 独立 API/CPU 环境 | `/home/nvidia/workspace/shanye-tts-service/.api-venv` |
+| 正式服务库 / 凭据 | `/home/nvidia/.local/share/shanye-tts` |
+| 正式音频 | `/home/nvidia/workspace/shanye-tts-service/audio` |
+| 环境配置 | `/home/nvidia/workspace/shanye-tts-service/service.env` |
+| ZONOS3 原生引擎与 GGUF 模型 | `/home/nvidia/workspace/zonos3-mini` |
+| 预编码音色 | `/home/nvidia/workspace/shanye-tts-service/audio/zonos3-voices` |
+| CPU 内容校验环境 | `/home/nvidia/workspace/shanye-tts-service/.qa-venv` |
 
-正式引擎为 ZONOS3-Mini C++/GGML CUDA，使用 `backbone-ptq.gguf` 和 `zac-keep2.gguf`。GPU worker 与 API/CPU 共用轻量 Python 3.11 环境，不依赖 Python torch、Transformers 或 Audio8 GPU 环境。原生进程由 GPU worker 拉起并常驻，通过 loopback HTTP 调用；中文 `cmn`，reference 模式，启用中文 LACI 对齐纠错与短句处理。所有新任务的引擎、权重版本、编码音色哈希和校验策略均冻结到快照，旧引擎缓存不会混用。
+选择 ZONOS3-Mini C++/GGML CUDA 时，使用 `backbone-ptq.gguf` 和 `zac-keep2.gguf`。GPU worker 与 API/CPU 共用轻量 Python 3.11 环境，不依赖 Python torch、Transformers 或 Audio8 GPU 环境。原生进程由 GPU worker 拉起并常驻，通过 loopback HTTP 调用；中文 `cmn`，reference 模式，启用中文 LACI 对齐纠错与短句处理。所有新任务的引擎、权重版本、编码音色哈希和校验策略均冻结到快照，旧引擎缓存不会混用。
 
-配置入口见 `server/deploy/service.env.example`：`SHANYE_ZONOS_ROOT`、`SHANYE_ZONOS_PORT`、`SHANYE_ZONOS_TIMEOUT` 和 `SHANYE_SPEECH_VERIFY*`。内置音色为 **林川**、**说书先生**、**青年说书人** 和 **利落说书人**，默认利落说书人。Web 工作台可另外上传新参考录音创建音色，见下方说明。原部署验收见 [记录](../reviews/zonos3-production-20261118/README.md)。
+配置入口见 `server/deploy/service.env.example`：`SHANYE_ZONOS_ROOT`、`SHANYE_ZONOS_PORT`、`SHANYE_ZONOS_TIMEOUT` 和 `SHANYE_SPEECH_VERIFY*`。内置音色及各引擎默认预设见 `server/voices.py`。Web 工作台可另外上传新参考录音创建音色，见下方说明。原部署验收见 [记录](../reviews/zonos3-production-20261118/README.md)。
 
 原生引擎重启时，私有端口若尚未释放，会先等待至多 65 秒（不超过 `SHANYE_ZONOS_TIMEOUT`），再开始实际生成，避免瞬时端口占用耗尽排队片段的尝试次数。不连接或终止占用端口的其他进程。宽容校验与队列恢复验收见 [记录](../reviews/tts-tolerant-qa-20261118/README.md)。
 
@@ -71,14 +73,14 @@ uv pip sync --python .venv/bin/python server/requirements-dev-lock.txt
 
 ```sh
 set -a
-. /home/jetson/workspace/shanye-tts-service/service.env
+. /home/nvidia/workspace/shanye-tts-service/service.env
 set +a
-cd /home/jetson/workspace/shanye-tts-service/app
+cd /home/nvidia/workspace/shanye-tts-service/app
 ../.api-venv/bin/python -m server.cli init
 ../.api-venv/bin/python -m server.cli check-storage
 ```
 
-初始化创建服务库和权限为 0600 的服务凭据，安装林川、说书先生、青年说书人和利落说书人预设，默认使用利落说书人。新服务器还需发布预编码音色文件和 voices.json；没有缓存时不能提交任务。书籍和任务须显式导入。元数据放本机 Linux 文件系统，模型和大文件放 `/home/jetson/workspace`。`check-storage` 实测临时文件 flush 和同目录替换，不能代替硬件断电保证。
+初始化创建服务库和权限为 0600 的服务凭据，安装内置预设。OmniVoice 默认使用青年说书人，ZONOS3 默认使用新派说书人。新服务器还需发布预编码音色文件和 voices.json；没有缓存时不能提交任务。书籍和任务须显式导入。元数据放本机 Linux 文件系统，模型和大文件放 `/home/nvidia/workspace`。`check-storage` 实测临时文件 flush 和同目录替换，不能代替硬件断电保证。
 
 复制 `server/deploy/shanye-tts-*.service` 到 `~/.config/systemd/user/`，核对路径后：
 
@@ -88,9 +90,9 @@ systemctl --user enable --now shanye-tts-api shanye-tts-cpu shanye-tts-gpu
 systemctl --user status shanye-tts-api shanye-tts-cpu shanye-tts-gpu
 ```
 
-两个正文下载 worker 同机运行，代码和缓存位于 `/home/jetson/workspace/shanye-content`，分别读取私有的 `content.env` / `content-2.env`，监听 17873 / 17874；模板为 `shanye-content.service` 和 `shanye-content-2.service`。公网 Rust 中转及目录服务仍在 `120.48.49.190`。
+正文下载 worker 独立部署，模板为 `shanye-content.service` 和 `shanye-content-2.service`。公网 Rust 中转及目录服务仍在 `120.48.49.190`。
 
-用户 linger 已启用，服务可以在 SSH 断开后继续；新机器需确认 `loginctl show-user "$USER" -p Linger`。API 仅监听服务器 loopback。GPU worker 空闲时不加载权重，首次任务加载后常驻；API 重启不重载模型。
+用户 linger 已启用，服务可以在 SSH 断开后继续；新机器需确认 `loginctl show-user "$USER" -p Linger`。API 仅监听服务器 loopback。GPU worker 启动时预热默认音色，API 重启不重载模型。
 
 ## 本地书库
 
@@ -123,7 +125,7 @@ systemctl --user status shanye-tts-api shanye-tts-cpu shanye-tts-gpu
 
 ## 用参考音频克隆音色
 
-Web 工作台启动时会扫描项目根目录 `sounds/` 下的 MP3、WAV、M4A、FLAC、AAC。音频旁边有同名 `.codes.npy`（林川也兼容 `LinChuan.codes.npy`）时自动作为预置旁白显示；只有音频没有预编码时会显示为「未编码」并禁用，避免误提交。工作台也支持使用新 MP3/M4A/WAV/FLAC/AAC 录音创建音色：展开「声音设置 → 用参考音频创建 ZONOS3 音色」，选择 3–30 秒干净单人录音，点击创建。逐字稿可选。首次由本机编码；联网时可将录音和参考码发布到服务器，离线时保存到本机供试听；新音色按文件名显示在旁白预设中，后续任务复用缓存。林川、说书先生、青年说书人、利落说书人和已经生成的任务继续使用原有快照。
+Web 工作台启动时会扫描项目根目录 `sounds/` 下的 MP3、WAV、M4A、FLAC、AAC。音频旁边有同名 `.codes.npy`（林川也兼容 `LinChuan.codes.npy`）时自动作为预置旁白显示；只有音频没有预编码时会显示为「未编码」并禁用，避免误提交。工作台也支持使用新 MP3/M4A/WAV/FLAC/AAC 录音创建音色：展开「声音设置 → 用参考音频创建 ZONOS3 音色」，选择 3–30 秒干净单人录音，点击创建。逐字稿可选。首次由本机编码；联网时可将录音和参考码发布到服务器，离线时保存到本机供试听；新音色按文件名显示在旁白预设中，后续任务复用缓存。已生成的任务继续使用原有快照。
 
 本机编码器默认位于仓库 `tmp/zonos3-mini`：`build-metal/zac-encoder-cli`、`clone-models/zac-encoder.gguf`、`clone-models/ssl-teacher.gguf`。可通过 `SHANYE_ZONOS_ENCODER_ROOT` 指定该目录。编码结果按原音频 SHA-256 缓存在 `.workbench/reference-voices/`。本机编码器可用即可显示上传入口；联网时才发布到服务器，离线时仍可保存并试听本机音色，不需要 Jetson 加载 5.6 GB 的编码模型。
 
@@ -131,7 +133,7 @@ Web 工作台启动时会扫描项目根目录 `sounds/` 下的 MP3、WAV、M4A�
 
 一次性准备林川：使用官方 `zac-encoder-cli`，载入 `zac-encoder.gguf` 和 `ssl-teacher.gguf`，将干净单人录音编码成 `LinChuan.codes.npy`（普通 `[T,10]` 编码）；可额外用 `spk-encoder-cli` 保存 `LinChuan.embedding.npy`。编码完成后只将录音、编码和哈希清单发布到服务端。正式合成走 reference 模式，优先复用同名 `.codes.npy`，无需部署约 5.6GB 的克隆编码模型。它是音色参考编码，不是微调模型。
 
-同目录文件结构：`LinChuan.mp3` / `LinChuan.codes.npy`、`青年说书人1.mp3` / `青年说书人1.codes.npy`、`青年说书人2.mp3` / `青年说书人2.codes.npy` 及 `voices.json`；工作台上传的新录音使用 `upload-<内容身份>.wav` 与同名 `.codes.npy`。清单冻结 speaker、native_name、相对于音频根目录的 audio_path/codes_path 和各自 SHA-256。可选的 `.embedding.npy` 不会额外显示为音色。参考转写留在清单供审计；ZONOS3 的 reference 模式不需要将逐字稿输入生成模型。
+青年说书人 v3 通过 `server.cli publish-builtin-voice` 发布为 `clone-nianqingshuoshuren-zonos3-v3`。OmniVoice 使用清单中的逐字稿和 `nianqingshuoshuren-zonos3-v3.wav`，ZONOS3 使用同名 `.codes.npy`。旧客户端为新任务提交的 v2 预设会解析到 v3，已生成的任务保留原快照。工作台上传的新录音使用 `upload-<内容身份>.wav` 与同名 `.codes.npy`。清单冻结 speaker、native_name、相对于音频根目录的 audio_path/codes_path 和各自 SHA-256。可选的 `.embedding.npy` 不会额外显示为音色。参考转写留在清单供审计；ZONOS3 的 reference 模式不需要将逐字稿输入生成模型。
 
 逐段生成后使用常驻 CPU ASR 粗查明显的大段漏读和增词；小幅差异放行并留记录，严重异常才有限重试，缺段不能发布成完整章节。ASR 容忍同音字，不能替代人名、多音字的人工听评。音色、权重或策略变化须发布新版本，不覆盖既有任务快照。
 
@@ -186,7 +188,7 @@ SHANYE_RELAY_POLL_SECONDS=5
 SHANYE_RELAY_LEASE_SECONDS=300
 SHANYE_RELAY_HEARTBEAT_SECONDS=15
 SHANYE_RELAY_REQUEST_TIMEOUT=30
-SHANYE_RELAY_DIRECT_URL=http://192.168.3.33:17871
+SHANYE_RELAY_DIRECT_URL=http://192.168.3.177:17871
 SHANYE_RELAY_DIRECT_HOST=0.0.0.0
 SHANYE_RELAY_DIRECT_PORT=17871
 ```

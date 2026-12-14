@@ -21,7 +21,7 @@ from .db import initialize, connect, transaction
 from .jobs import submit, detail, action, cached_audio, verified_file
 from .presets import capabilities, create_preset, snapshot
 from .narration import chapter_parts
-from .voices import BUILTIN_PRESET_IDS, NARRATOR_INSTRUCTION, default_preset_for, display_instruction
+from .voices import REPLACED_PRESETS, BUILTIN_PRESET_IDS, NARRATOR_INSTRUCTION, default_preset_for, display_instruction
 from tts.common import digest, has_spoken_content
 from .db import encoded
 from tts.audio import atomic_bytes, media_duration
@@ -113,6 +113,8 @@ def create_app(settings: Settings):
             speaker = str(voice.get("speaker", ""))
             safe_id = ("clone-" + speaker.removeprefix("clone:")) if speaker.startswith("clone:") else (
                 "zonos3-haoran-v1" if speaker == "zonos:haoran" else speaker.replace("/", "_"))
+            if safe_id in REPLACED_PRESETS:
+                continue
             voices.append({"id": safe_id, "speaker": speaker,
                            "name": voice.get("name", safe_id), "codes": relative,
                            "sha256": digest_value})

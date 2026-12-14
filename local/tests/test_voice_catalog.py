@@ -60,6 +60,46 @@ class VoiceCatalogTests(unittest.TestCase):
             )
             self.assertTrue(voices["voices"][0]["ready"])
 
+    def test_engine_defaults_survive_same_name_local_voices(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root, custom_root=root / "custom")
+            voices = [
+                {"preset_id": "clone-xinpaishuoshuren-zonos3-v1", "label": "新派说书人"},
+                {"preset_id": "clone-nianqingshuoshuren-zonos3-v3", "label": "青年说书人"},
+                {"preset_id": "clone-liluoshuoshuren-zonos3-v2", "label": "利落说书人"},
+            ]
+            defaults = {
+                "zonos3-mini-ggml-cuda": voices[0]["preset_id"],
+                "omnivoice-0.2.1-cuda": voices[1]["preset_id"],
+            }
+            for voice in voices:
+                (root / (voice["label"] + ".mp3")).touch()
+                (root / (voice["label"] + ".txt")).write_text("参考逐字稿")
+            (root / "任公2.mp3").touch()
+            (root / "任公2.txt").write_text("新逐字稿")
+            offline = catalog.voices(OfflineRemote())
+            self.assertEqual(1, sum(v["label"] == "利落说书人" for v in offline["voices"]))
+            omni_id = offline["default_preset_ids"]["omnivoice-0.2.1-offline"]
+            self.assertEqual("青年说书人", catalog.entry(omni_id)["name"])
+            self.assertEqual("参考逐字稿", catalog.entry(omni_id)["text"].read_text())
+            liluo = next(v["preset_id"] for v in offline["voices"] if v["label"] == "利落说书人")
+            self.assertEqual("新逐字稿", catalog.entry(liluo)["text"].read_text())
+
+            class PublishedRemote(OnlineRemote):
+                def request(self, path):
+                    if path.endswith("/presets"):
+                        return {"items": [{"id": v["preset_id"], "name": v["label"]} for v in voices]}
+                    return {"voices": voices, "default_preset_id": voices[0]["preset_id"],
+                            "default_preset_ids": defaults}
+
+            remote = PublishedRemote()
+            published = catalog.voices(remote)["voices"]
+            presets = catalog.presets(remote)["items"]
+            for voice in voices[:2]:
+                self.assertEqual([voice], [v for v in published if v["label"] == voice["label"]])
+                self.assertEqual([voice["preset_id"]], [p["id"] for p in presets if p["name"] == voice["label"]])
+
     def test_libra_builtin_voices_are_exposed_only_when_enabled(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

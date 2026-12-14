@@ -4,17 +4,21 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from server import omnivoice_runtime
 from server.config import ENGINE, OMNIVOICE_ENGINE, OMNIVOICE_MODEL, OMNIVOICE_REVISION, Settings
 from server.db import connect
-from server.omnivoice_runtime import (
+from server.omnivoice_runtime import OmniVoiceEngine
+from server.omnivoice_service import generate_clips
+from server.omnivoice_narration import (
     DEFAULT_JOIN_PAUSE_MS, GENERATION_MAX_CHARS, JOIN_PAUSE_MS,
-    OMNIVOICE_SPEECH_PLAN, OmniVoiceEngine, join_pause_ms,
+    BOUNDED_PAUSES_SPEECH_PLAN, CLAUSE48_SPEECH_PLAN, COMMA200_SPEECH_PLAN, LEGACY_SPEECH_PLAN, OMNIVOICE_SPEECH_PLAN, SOFT64_SPEECH_PLAN,
+    join_clips, join_pause_ms, narration_fragments,
 )
 from server.presets import capabilities, snapshot
 from server.tests.fixtures import install_test_voice
@@ -55,6 +59,29 @@ PASSED = dict(accepted=True, differences=[])
 FAILED = dict(accepted=False, differences=[], gaps=[dict(text="木门")])
 
 
+class OmniVoiceDecodeTests(unittest.TestCase):
+    def test_variable_length_decode_restores_reference_tuning_after_failure(self):
+        cudnn = SimpleNamespace(benchmark=True)
+        torch = SimpleNamespace(backends=SimpleNamespace(cudnn=cudnn), cuda=Mock())
+        model = Mock(device="cuda:0")
+
+        def prompt(**kwargs):
+            self.assertTrue(cudnn.benchmark)
+            return SimpleNamespace(ref_text=kwargs["ref_text"])
+
+        def fail(**kwargs):
+            self.assertFalse(cudnn.benchmark)
+            raise RuntimeError("decode failed")
+
+        model.create_voice_clone_prompt.side_effect = prompt
+        model.generate.side_effect = fail
+        modules = {"torch": torch, "omnivoice.utils.text": SimpleNamespace(add_punctuation=str)}
+        with patch.dict(sys.modules, modules), self.assertRaisesRegex(RuntimeError, "decode failed"):
+            generate_clips(model, ["春风。"], ref_audio="ref.wav", ref_text="参考。",
+                           speed=1, steps=32, seed=None, prompt_cache={})
+        self.assertTrue(cudnn.benchmark)
+
+
 class OmniVoiceConfigTests(unittest.TestCase):
     def settings_for(self, root, engine):
         settings = Settings(
@@ -77,6 +104,8 @@ class OmniVoiceConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             zonos = self.settings_for(Path(root), ENGINE)
             capabilities_zonos = capabilities(zonos)
+            self.assertEqual("clone-nianqingshuoshuren-zonos3-v3", OMNIVOICE_DEFAULT_PRESET_ID)
+            self.assertNotEqual(DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID)
             self.assertEqual(DEFAULT_PRESET_ID, capabilities_zonos["default_preset_id"])
             self.assertEqual(OMNIVOICE_DEFAULT_PRESET_ID,
                              capabilities_zonos["default_preset_ids"][OMNIVOICE_ENGINE])
@@ -84,6 +113,13 @@ class OmniVoiceConfigTests(unittest.TestCase):
                                 for voice in capabilities_zonos["voices"]))
             omni = self.settings_for(Path(root), OMNIVOICE_ENGINE)
             self.assertEqual(OMNIVOICE_DEFAULT_PRESET_ID, capabilities(omni)["default_preset_id"])
+            with closing(connect(omni)) as db:
+                migrated = snapshot(db, omni, "clone-nianqingshuoshuren-zonos3-v2", None)
+                liluo = snapshot(db, omni, "clone-liluoshuoshuren-zonos3-v1", None)
+            self.assertEqual(OMNIVOICE_DEFAULT_PRESET_ID, migrated["voice_preset_version_id"])
+            self.assertEqual("clone:nianqingshuoshuren-zonos3-v3", migrated["generation"]["speaker"])
+            self.assertEqual("clone-liluoshuoshuren-zonos3-v2", liluo["voice_preset_version_id"])
+            self.assertEqual("clone:liluoshuoshuren-zonos3-v2", liluo["generation"]["speaker"])
             self.assertEqual(DEFAULT_PRESET_ID, default_preset_for(ENGINE))
             self.assertEqual(OMNIVOICE_DEFAULT_PRESET_ID, default_preset_for(OMNIVOICE_ENGINE))
 
@@ -193,6 +229,28 @@ class OmniVoiceEngineTests(unittest.TestCase):
         )
         self.assertEqual(expected, len(samples))
 
+    def test_long_sentence_with_no_safe_pause_stays_whole(self):
+        clause = "春风拂过河岸" * 12
+        for text in (clause, clause + "1,000元", clause + "12:30分"):
+            self.assertEqual([text], narration_fragments(text))
+        self.assertEqual([clause + "，", "河对岸也亮起了灯。"],
+                         narration_fragments(clause + "，河对岸也亮起了灯。"))
+
+    def test_only_new_jobs_break_up_medium_length_sentences(self):
+        text = "春风拂过河岸" * 6 + "，" + "雨点落在石桥" * 6 + "。"
+        row = self.row(text)
+        self.generate([row], {**self.config, "speech_plan": LEGACY_SPEECH_PLAN})
+        self.assertEqual([text], self.requests()[-1]["texts"])
+        self.assertEqual(LEGACY_SPEECH_PLAN, self.engine.last_execution[row["id"]]["speech_plan"])
+        self.generate([row])
+        self.assertEqual(narration_fragments(text), self.requests()[-1]["texts"])
+        self.assertEqual(2, len(self.requests()[-1]["texts"]))
+
+    def test_frozen_v3_medium_sentence_keeps_its_context(self):
+        text = "实际上，河上为了通行的确是有大量浮桥的，但对于一个只有几升小米的过客来说，却不可能靠着自己渡过去。"
+        self.assertGreater(len(text), GENERATION_MAX_CHARS)
+        self.assertEqual([text], narration_fragments(text, SOFT64_SPEECH_PLAN))
+
     def test_join_pause_follows_the_punctuation_it_was_cut_at(self):
         # Each case is the clause that ENDS at the join, so the pause is owed
         # by its own trailing mark, not by the sentence the segment belongs to.
@@ -207,7 +265,7 @@ class OmniVoiceEngineTests(unittest.TestCase):
         }
         for text, mark in cases.items():
             expected = next(p for group, p in JOIN_PAUSE_MS.items() if mark in group)
-            self.assertEqual(expected, join_pause_ms(text), text)
+            self.assertEqual(expected, join_pause_ms(text, SOFT64_SPEECH_PLAN), text)
 
     def test_join_pause_looks_past_closing_quotes_and_falls_back(self):
         # The cut may land after a closer, so the mark it belongs to is the one
@@ -216,13 +274,13 @@ class OmniVoiceEngineTests(unittest.TestCase):
         self.assertEqual(join_pause_ms("林川来了"), DEFAULT_JOIN_PAUSE_MS)
         self.assertEqual(join_pause_ms("林川来了 "), DEFAULT_JOIN_PAUSE_MS)
 
-    def test_join_only_tops_up_silence_the_model_already_produced(self):
-        text = "林川推开木门，看着屋内的摆设。" * 8
+    def test_frozen_v4_comma_keeps_longer_natural_silence(self):
+        text = "林川迎着山风推开记忆中那扇斑驳掉漆的木门听见里面传来响声，看着屋内那些被经年的灰尘遮盖却依然熟悉的摆设。"
         row = self.row(text)
         # A clip that already ends in silence must not gain a whole extra pause.
         loud = np.full(24000, 0.1, dtype=np.float32)
         quiet = np.zeros(12000, dtype=np.float32)
-        clips = [np.concatenate([loud, quiet]) for _ in range(2)]
+        clips = [np.concatenate([loud, quiet[:4800]]), np.concatenate([quiet[:7200], loud])]
 
         def fake_request(request):
             return dict(ok=True, files=request["outputs"], prompt_cache_hit=False)
@@ -233,20 +291,103 @@ class OmniVoiceEngineTests(unittest.TestCase):
         with patch.object(self.engine, "_request", side_effect=fake_request), \
              patch.object(self.engine.verifier, "verify", return_value=PASSED), \
              patch("server.omnivoice_runtime.np.load", side_effect=fake_load):
-            samples = self.engine.generate([row], self.config)[0]
+            samples = self.engine.generate([row], {**self.config, "speech_plan": COMMA200_SPEECH_PLAN})[0]
         joins = self.engine.last_execution[row["id"]]["joins"]
         self.assertEqual(1, len(joins))
-        self.assertEqual(250, joins[0]["target_ms"])
+        self.assertEqual(200, joins[0]["target_ms"])
         self.assertEqual(500, joins[0]["existing_ms"])
         self.assertEqual(0, joins[0]["inserted_ms"])
-        self.assertEqual(2 * 36000, len(samples))
+        self.assertEqual(60000, len(samples))
 
-    def test_short_segment_stays_a_single_request_with_no_join_silence(self):
+    def test_frozen_v3_short_segment_stays_a_single_take(self):
         row = self.row("门外雨停了，林川放下书。")
-        samples = self.generate([row])[0]
+        samples = self.generate([row], {**self.config, "speech_plan": SOFT64_SPEECH_PLAN})[0]
         self.assertEqual(["门外雨停了，林川放下书。"], self.requests()[-1]["texts"])
         self.assertEqual(24000, len(samples))
         self.assertEqual([], self.engine.last_execution[row["id"]]["joins"])
+
+    def test_frozen_v5_short_chinese_commas_keep_two_real_gaps(self):
+        row = self.row("永和五年，时值七月，正当初秋。")
+        samples = self.generate([row], {**self.config, "speech_plan": BOUNDED_PAUSES_SPEECH_PLAN})[0]
+        self.assertEqual(["永和五年，", "时值七月，", "正当初秋。"], self.requests()[0]["texts"])
+        self.assertEqual(3 * 24000 + 2 * 4800, len(samples))
+        joins = self.engine.last_execution[row["id"]]["joins"]
+        self.assertEqual([200, 200], [join["inserted_ms"] for join in joins])
+        for frozen in (CLAUSE48_SPEECH_PLAN, SOFT64_SPEECH_PLAN):
+            self.assertEqual([row["spoken_text"]], narration_fragments(row["spoken_text"], frozen))
+
+    def test_short_sentence_preserves_commas_in_a_single_model_take(self):
+        row = self.row("永和五年，时值七月，正当初秋。")
+        self.generate([row])
+        self.assertEqual([row["spoken_text"]], self.requests()[0]["texts"])
+        self.assertEqual([], self.engine.last_execution[row["id"]]["joins"])
+
+    def test_long_sentence_keeps_enumerations_and_short_tail_in_context(self):
+        names = "大晋征讨大都督青、徐、兖、豫、扬诸军事，"
+        text = "八月秋后，" + names + "太后亲父褚裒兴师北伐，不过一月有余，遇前锋青州代陂一败而狼狈归于广陵。"
+        parts = narration_fragments(text)
+        self.assertEqual(text, "".join(parts))
+        self.assertEqual(2, len(parts))
+        self.assertTrue(any(names in part for part in parts))
+        self.assertTrue(parts[0].endswith("，"))
+
+    def test_comma_counts_quiet_edges_without_cutting_syllables(self):
+        loud = np.full(12000, .1, dtype=np.float32)
+        # Quiet model tails are audible samples and must be retained verbatim.
+        quiet = np.full(1200, .003, dtype=np.float32)
+        left, right = np.r_[loud, quiet], np.r_[quiet, loud]
+        samples, joins = join_clips(["春风，", "秋雨。"], [left, right])
+        self.assertEqual((100, 100), (joins[0]["existing_ms"], joins[0]["inserted_ms"]))
+        np.testing.assert_array_equal(samples, np.r_[left, np.zeros(2400), right])
+
+    def test_only_excess_silent_edges_are_trimmed_at_consecutive_joins(self):
+        tone = np.full(9600, .15, dtype=np.float32)
+        gap = np.zeros(12000, dtype=np.float32)
+        clips = [np.r_[tone, gap], np.r_[gap, tone, gap], np.r_[gap, tone]]
+        samples, joins = join_clips(["春风，", "夜雨。", "明月。"], clips)
+        self.assertEqual([650, 350], [j["trimmed_ms"] for j in joins])
+        np.testing.assert_array_equal(samples, np.r_[tone, np.zeros(8400), tone, np.zeros(15600), tone])
+
+    def test_breath_and_whisper_are_protected_even_beyond_the_pause_ceiling(self):
+        tone = np.full(24000, .1, dtype=np.float32)
+        breath = np.full(9000, .0045, dtype=np.float32)
+        clips = [np.r_[tone, breath], np.full(24000, .001, dtype=np.float32)]
+        samples, joins = join_clips(["风起，", "夜静。"], clips)
+        self.assertEqual(0, joins[0]["trimmed_ms"])
+        np.testing.assert_array_equal(samples, np.concatenate(clips))
+
+    def test_internal_comma_shortens_only_the_middle_of_a_long_silent_hold(self):
+        tone = np.full(7200, .1, dtype=np.float32)
+        silence = np.zeros(14400, dtype=np.float32)
+        # Speech edges, a brief word-internal closure and an audible breath
+        # must survive even when the comma pause is shortened.
+        first = np.r_[silence, tone, silence[:1200], tone]
+        second = np.r_[tone, np.full_like(silence, .006), tone, silence]
+        original = np.r_[first, silence, second]
+        text = ["风停了，她继续往前走。"]
+        joined, joins = join_clips(text, [original])
+        np.testing.assert_array_equal(joined, np.r_[first, silence[:6720], second])
+        self.assertEqual([], joins)
+        for unchanged in (["她继续往前走。"], ["他问：风停了吗？"], ["一共1,000元。"]):
+            np.testing.assert_array_equal(original, join_clips(unchanged, [original])[0])
+        np.testing.assert_array_equal(original, join_clips(text, [original], BOUNDED_PAUSES_SPEECH_PLAN)[0])
+
+    def test_sentence_gap_already_present_in_quiet_room_tone_is_not_padded_again(self):
+        tone = np.full(24000, .1, dtype=np.float32)
+        quiet = np.full(6000, .001, dtype=np.float32)
+        clips = [np.r_[tone, quiet], np.r_[quiet, tone]]
+        samples, joins = join_clips(["天晴了。", "她推开门。"], clips)
+        self.assertEqual(0, joins[0]["inserted_ms"])
+        np.testing.assert_array_equal(samples, np.concatenate(clips))
+
+    def test_comma_planning_protects_numbers_and_never_sends_punctuation_alone(self):
+        self.assertEqual(
+            ["在12:30核对1,000、3.14和2,000，再登记。"],
+            narration_fragments("在12:30核对1,000、3.14和2，000，，再登记。"),
+        )
+        self.assertEqual([], narration_fragments("“，。”"))
+        self.assertEqual(["天胡开局。", "永和五年，时值七月。"],
+                         narration_fragments("天胡开局。永和五年，时值七月。"))
 
     def test_segment_without_spoken_content_is_skipped_without_a_request(self):
         result = self.engine.generate([self.row("……")], self.config)[0]
@@ -289,7 +430,7 @@ class OmniVoiceEngineTests(unittest.TestCase):
         self.assertEqual(["rejected-content"], [p["state"] for p in execution["parts"]])
 
     def test_per_fragment_fallback_accepts_a_whole_segment_misalignment(self):
-        text = "林川推开木门，看着屋内的摆设。" * 8
+        text = "林川迎着山风推开记忆中那扇斑驳掉漆的木门听见里面传来响声，看着屋内那些被经年的灰尘遮盖却依然熟悉的摆设。"
         row = self.row(text)
         # One ASR pass over joined clauses can misalign at the artificial
         # boundary; every clause on its own still reads completely.
@@ -303,7 +444,7 @@ class OmniVoiceEngineTests(unittest.TestCase):
                          execution["verification_checks"][0]["fallback"])
 
     def test_real_omission_in_one_clause_survives_the_fallback(self):
-        text = "林川推开木门，看着屋内的摆设。" * 8
+        text = "林川迎着山风推开记忆中那扇斑驳掉漆的木门听见里面传来响声，看着屋内那些被经年的灰尘遮盖却依然熟悉的摆设。"
         row = self.row(text)
         with patch.object(self.engine.verifier, "verify",
                           side_effect=[FAILED, FAILED, PASSED]):
@@ -314,18 +455,18 @@ class OmniVoiceEngineTests(unittest.TestCase):
     def test_clauses_of_one_segment_share_a_single_resident_request(self):
         # omnivoice_batch_size defaults to 1, so each segment is its own
         # request, but all of its clauses must travel together in it.
-        row = self.row("林川推开木门，看着屋内的摆设。" * 8)
+        row = self.row("林川迎着山风推开记忆中那扇斑驳掉漆的木门听见里面传来响声，看着屋内那些被经年的灰尘遮盖却依然熟悉的摆设。")
         self.generate([row])
         self.assertEqual(1, len(self.requests()))
         self.assertEqual(2, len(self.requests()[0]["texts"]))
 
     def test_several_segments_batch_their_clauses_into_one_request(self):
         self.settings.omnivoice_batch_size = 2
-        rows = [self.row("林川推开木门，看着屋内的摆设。" * 8, 3),
+        rows = [self.row("林川推开了那扇木门。", 3),
                 self.row("门外雨停了，林川放下书。", 4)]
         results = self.generate(rows)
         self.assertEqual(1, len(self.requests()))
-        self.assertEqual(3, len(self.requests()[0]["texts"]))
+        self.assertEqual([r["spoken_text"] for r in rows], self.requests()[0]["texts"])
         self.assertFalse(any(isinstance(r, Exception) for r in results))
 
 

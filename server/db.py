@@ -13,6 +13,7 @@ from .voices import (
     DEFAULT_CLONE_ID,
     DEFAULT_PRESET_ID,
     DEFAULT_VOICE_NAME,
+    REPLACED_PRESETS,
     NARRATOR_INSTRUCTION,
     HAORAN_PRESET_ID,
 )
@@ -153,6 +154,7 @@ def initialize(settings: Settings):
                 ("clone-nianqingshuoshuren2-zonos3-v1",),
                 ("clone-shuoshuxiansheng-zonos3-v1",),
                 (HAORAN_PRESET_ID,),
+                *((old_id,) for old_id in REPLACED_PRESETS),
             ],
         )
         # Keep the approved reference's stable ID shared by Android and web.

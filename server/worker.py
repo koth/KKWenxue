@@ -778,6 +778,50 @@ class Worker:
         self.verified_jobs.add(job["id"])
         return bool(invalid)
 
+    def warmup(self):
+        """Pay one-time inference setup at startup instead of on the first job.
+
+        The first synthesis after a process start pays kernel selection, cuBLAS
+        autotuning, allocator growth and reference-prompt encoding. Doing a tiny
+        throwaway run here moves that cost off the first real chapter.
+        """
+        if self.role != "gpu" or not self.settings.clone_model_ready:
+            return
+        from .presets import snapshot
+        from .voices import default_preset_for
+
+        began = time.monotonic()
+        self.status.update(state="warming-up")
+        self.pulse()
+        try:
+            with closing(connect(self.settings)) as db:
+                config = dict(
+                    snapshot(
+                        db, self.settings, default_preset_for(self.engine_id), None,
+                        self.engine_id,
+                    )["generation"]
+                )
+            # Warmup audio is discarded, so a missing verifier or a short
+            # rejection must never fail it.
+            config["verification"] = None
+            row = dict(
+                id="warmup", revision_id="warmup", segment_index=0,
+                sentence_index=0, chapter_index=0, depth=0,
+                attempt_number=1, retry_round=0,
+                original_text="预热测试。", spoken_text="预热测试。",
+                start_utf16=0, end_utf16=6,
+            )
+            self.engine.generate([row], config)
+            elapsed = time.monotonic() - began
+            self.status.update(warmup_seconds=round(elapsed, 1))
+            log.info("Warmed up %s in %.1fs", self.engine_id, elapsed)
+        except Exception:
+            # A failed warmup only costs the first job its speed advantage.
+            log.warning("Warmup failed; the first job may be slower", exc_info=True)
+        finally:
+            self.status.update(state="idle")
+            self.pulse()
+
     def tick(self):
         with closing(connect(self.settings)) as db:
             if self.role == "cpu":
@@ -825,6 +869,7 @@ class Worker:
                 while not self.stopping.is_set():
                     try:
                         with GPULock():
+                            self.warmup()
                             self.loop()
                         break
                     except RuntimeError as exc:

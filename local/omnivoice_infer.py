@@ -32,50 +32,31 @@ def main():
     if sys.platform == "darwin":
         os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-    import numpy as np
     import soundfile as sf
     import torch
-    from transformers import HiggsAudioV2TokenizerModel
+    # The workbench invokes this file by absolute path with the model's Python.
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from server.omnivoice_narration import join_clips, narration_fragments
+    from server.omnivoice_service import generate_clips, load_model
 
-    from omnivoice import OmniVoice
-
-    device = resolve_device(
+    args.device = resolve_device(
         args.device,
         mps_available=torch.backends.mps.is_available(),
         cuda_available=torch.cuda.is_available(),
     )
-    # Some Apple Silicon devices produce garbled audio with FP16/SDPA
-    # (k2-fsa/OmniVoice#172). Favor stability for offline previews.
-    is_mps = device.startswith("mps")
-    dtype = torch.float32 if device == "cpu" or is_mps else torch.float16
-    model_options = {"attn_implementation": "eager"} if is_mps else {}
-    original_tokenizer_loader = HiggsAudioV2TokenizerModel.from_pretrained
-
-    def load_tokenizer_without_remote_kernels(*args, **kwargs):
-        kwargs["use_kernels"] = False
-        return original_tokenizer_loader(*args, **kwargs)
-
-    HiggsAudioV2TokenizerModel.from_pretrained = load_tokenizer_without_remote_kernels
-    model = OmniVoice.from_pretrained(
-        args.model,
-        device_map=device,
-        dtype=dtype,
-        use_kernels=False,
-        **model_options,
+    fragments = narration_fragments(args.text)
+    if not fragments:
+        raise ValueError("当前分段没有可朗读文本")
+    model, _, _ = load_model(args)
+    clips, _ = generate_clips(
+        model, fragments, ref_audio=args.ref_audio, ref_text=args.ref_text,
+        steps=args.steps, speed=args.speed, seed=42, prompt_cache={},
     )
-    audio = model.generate(
-        text=args.text,
-        ref_audio=args.ref_audio,
-        ref_text=args.ref_text,
-        num_step=args.steps,
-        speed=args.speed,
-    )[0]
-    samples = np.asarray(audio, dtype=np.float32)
-    if samples.ndim != 1 or samples.size == 0 or not np.isfinite(samples).all():
-        raise RuntimeError("OmniVoice 返回了无效音频")
+    samples, _ = join_clips(fragments, clips, rate=model.sampling_rate)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(output, samples, 24000, subtype="PCM_16")
+    sf.write(output, samples, model.sampling_rate, subtype="PCM_16")
 
 
 if __name__ == "__main__":

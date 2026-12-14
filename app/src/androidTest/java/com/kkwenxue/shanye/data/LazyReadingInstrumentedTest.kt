@@ -4,7 +4,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
+import androidx.activity.compose.setContent
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.kkwenxue.shanye.clickShelfButton
+import com.kkwenxue.shanye.findShelfLabel
+import com.kkwenxue.shanye.ui.SourceSwitchDialog
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.*
 import org.json.JSONObject
@@ -24,6 +29,8 @@ class LazyReadingInstrumentedTest {
     private fun context(name: String=UUID.randomUUID().toString())=object:ContextWrapper(target) {
         val root=File(target.filesDir,"lazy-tests/$name").apply{mkdirs()}
         override fun getApplicationContext():Context=this
+        override fun getSharedPreferences(name: String, mode: Int) =
+            super.getSharedPreferences("lazy-${root.name}-$name", mode)
         override fun getFilesDir()=File(root,"files").apply{mkdirs()}
         override fun getDatabasePath(name:String)=File(root,name)
         override fun openOrCreateDatabase(name:String,mode:Int,factory:SQLiteDatabase.CursorFactory?)=SQLiteDatabase.openDatabase(getDatabasePath(name).path,factory,SQLiteDatabase.CREATE_IF_NECESSARY)
@@ -136,6 +143,216 @@ class LazyReadingInstrumentedTest {
         sample.copy(remoteSource = "suduguu", chapters = sample.chapters.mapIndexed { index, ref ->
             ref.copy(id = "online:catalog:77:chapter:${991 + index}")
         })
+    }
+
+    private fun version(revision: String, count: Int) = JSONObject()
+        .put("bookId", 77).put("sourceKey", "suduguu").put("remoteRevision", revision)
+        .put("latestChapter", "其他来源的最新章").put("chapterCount", count)
+
+    private fun directory(revision: String, vararg ids: Int) = JSONObject()
+        .put("bookId", 77).put("sourceKey", "suduguu").put("revision", revision)
+        .put("chapterCount", ids.size).put("items", JSONArray().apply {
+            ids.forEachIndexed { index, id ->
+                put(JSONObject().put("chapterId", id).put("index", index).put("title", "第${id - 990}章"))
+            }
+        })
+
+    @Test fun rejectedSourceNeverPublishesInflatedCountOrSuccessfulCheck() = runBlocking {
+        val ctx = context()
+        val original = book(1310).copy(remoteSource = "suduguu")
+        BookDatabase(ctx).use { db ->
+            db.save(original)
+            db.markOnlineStatus(original.id, OnlineSyncStatus("failed", checkedAt = 123, latestCount = 3167))
+        }
+        for (legacy in listOf(true, false)) {
+            Server(status = { if (legacy && it.contains("/version")) 200 else 409 }) { path ->
+                if (legacy && path.contains("/version")) version("r2", 3167)
+                else JSONObject().put("code", if (legacy) "source_unresolved" else "source_stale")
+            }.use { server ->
+                OnlineLibrarySync(ctx, server.client).sync(listOf(original), retry = true) { fail("不应写入目录") }
+                assertEquals(if (legacy) 2 else 1, server.hits.get())
+                val status = OnlineLibrarySync.statuses.value.getValue(original.id)
+                assertEquals("source_issue", status.state)
+                assertEquals(0L, status.newChapters)
+                assertEquals(0L, status.latestCount)
+                assertNull(status.latestTitle)
+                assertEquals(123L, status.checkedAt)
+                BookDatabase(ctx).use { db ->
+                    assertEquals(status, db.onlineStatus(original.id))
+                    assertEquals(original, db.load(original.id).single())
+                }
+            }
+        }
+    }
+
+    @Test fun syncPinsPagesRestartsOnceAndKeepsRollbackUntilManualRetry() = runBlocking {
+        val ctx = context()
+        val original = directBook()
+        BookDatabase(ctx).use { it.save(original) }
+        val versions = AtomicInteger()
+        Server(status = { if (it.contains("revision=r2")) 409 else 200 }) { path ->
+            when {
+                path.endsWith("/version?source=suduguu") -> version(if (versions.incrementAndGet() == 1) "r2" else "r3", 3)
+                path.contains("revision=r2&source=suduguu") -> JSONObject().put("code", "stale_revision")
+                path.contains("revision=r3&source=suduguu") -> directory("r3", 991, 992, 993)
+                else -> JSONObject()
+            }
+        }.use { server ->
+            val sync = OnlineLibrarySync(ctx, server.client)
+            val updates = mutableListOf<Book>()
+            sync.sync(listOf(original, original), retry = true) { updates += it }
+            val updated = updates.single()
+            assertEquals("r3", updated.activeRevision)
+            assertEquals(4, server.hits.get())
+            assertTrue(OnlineLibrarySync.statuses.value.getValue(original.id).canRollback)
+            sync.sync(listOf(updated), retry = true) { fail("同一版本不应重新写入") }
+            assertEquals(5, server.hits.get())
+            assertEquals("第3章", OnlineLibrarySync.statuses.value.getValue(original.id).latestTitle)
+            val restored = requireNotNull(sync.rollback(updated))
+            assertEquals(original.chapters, restored.chapters)
+            BookDatabase(ctx).use { db ->
+                assertTrue(runCatching { db.saveRefreshedManifest(restored, updated) }.isFailure)
+                assertEquals(restored, db.load(restored.id).single())
+            }
+            sync.sync(listOf(restored)) { fail("不能自动覆盖用户回滚") }
+            assertEquals("rolled_back", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+            assertEquals(6, server.hits.get())
+            sync.sync(listOf(restored), retry = true) { updates += it }
+            assertEquals(2, updates.size)
+            assertEquals(8, server.hits.get())
+        }
+    }
+
+    @Test fun syncRequiresConfirmationForRemovedChaptersAndRejectsSourceChanges() = runBlocking {
+        val ctx = context()
+        val original = directBook()
+        BookDatabase(ctx).use { it.save(original) }
+        Server { path ->
+            if (path.contains("/version")) version("r2", 1) else directory("r2", 991)
+        }.use { server ->
+            val sync = OnlineLibrarySync(ctx, server.client)
+            sync.sync(listOf(original), retry = true) { fail("未确认删章") }
+            val plan = requireNotNull(OnlineLibrarySync.statuses.value.getValue(original.id).plan)
+            assertEquals(listOf("第2章"), plan.deleted)
+            sync.postpone(original, plan)
+            assertTrue(runCatching { OnlineChapterStore(ctx).refreshManifest(original, server.client) }.isFailure)
+            sync.sync(listOf(original)) { fail("已选择稍后更新") }
+            assertEquals("postponed", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+            sync.sync(listOf(original), retry = true, confirmed = plan) { assertEquals(1, it.chapters.size) }
+            assertEquals("completed", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+        }
+        Server { path ->
+            if (path.contains("/version")) version("r3", 2)
+            else directory("r3", 991, 992).put("sourceKey", "sudugu520")
+        }.use { server ->
+            OnlineLibrarySync(ctx, server.client).sync(listOf(original), retry = true) { fail("不能应用其他书源的目录") }
+            assertEquals("failed", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+        }
+        BookDatabase(ctx).use { db ->
+            val live = db.load(original.id).single()
+            assertEquals("r2", live.activeRevision)
+            db.save(live.copy(remoteSource = "sudugu520", activeRevision = "other"))
+            assertFalse(db.hasRollback(original.id))
+            assertNull(db.rollback(original.id))
+            assertFalse(db.markOnlineStatus(original.id, OnlineSyncStatus("failed"), live))
+        }
+    }
+
+    @Test fun shorterAlternateSourceRequiresExplicitSecondClick() {
+        val ctx = context()
+        val original = directBook()
+        BookDatabase(ctx).use { it.save(original) }
+        val switched = java.util.concurrent.CountDownLatch(1)
+        Server { path ->
+            if (path.endsWith("/sources")) JSONObject().put("bookId", 77).put("items", JSONArray().put(
+                JSONObject().put("sourceKey", "sudugu520").put("sourceTitle", original.title)
+                    .put("sourceAuthor", original.author).put("bindingState", "confirmed")
+            )) else directory("r2", 991).put("sourceKey", "sudugu520")
+        }.use { server ->
+            ActivityScenario.launch(androidx.activity.ComponentActivity::class.java).use { scenario ->
+                scenario.onActivity { host ->
+                    host.setContent {
+                        androidx.compose.material3.MaterialTheme {
+                            SourceSwitchDialog(original, server.client, ctx, {}, { switched.countDown() })
+                        }
+                    }
+                }
+                clickShelfButton("切换")
+                assertNotNull(findShelfLabel("仍然切换"))
+                assertEquals(1L, switched.count)
+                assertEquals(original, BookDatabase(ctx).use { it.load(original.id).single() })
+                clickShelfButton("仍然切换")
+                assertTrue(switched.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals(2, server.hits.get())
+                val saved = BookDatabase(ctx).use { it.load(original.id).single() }
+                assertEquals("sudugu520", saved.remoteSource)
+                assertEquals(1, saved.chapters.size)
+            }
+        }
+    }
+
+    @Test fun manifestRecoveryCannotResurrectARemovedBook() = runBlocking {
+        val ctx = context()
+        val original = directBook()
+        BookDatabase(ctx).use { it.save(original) }
+        Server {
+            BookDatabase(ctx).use { db -> db.deleteBook(original.id) }
+            directory("r2", 991, 992, 993)
+        }.use { server ->
+            assertTrue(runCatching { OnlineChapterStore(ctx).refreshManifest(original, server.client) }.isFailure)
+        }
+        BookDatabase(ctx).use { assertTrue(it.load(original.id).isEmpty()) }
+    }
+
+    @Test fun automaticSyncRecoversFromATransientFailureWithoutFetchingBodies() = runBlocking {
+        val ctx = context()
+        val original = directBook()
+        BookDatabase(ctx).use { it.save(original) }
+        val requests = AtomicInteger()
+        Server(status = { if (requests.incrementAndGet() == 1) 502 else 200 }) { path ->
+            when {
+                path.contains("/version") -> version("r2", 3)
+                path.contains("/manifest") -> directory("r2", 991, 992, 993)
+                else -> JSONObject()
+            }
+        }.use { server ->
+            val sync = OnlineLibrarySync(ctx, server.client)
+            sync.sync(listOf(original)) { assertTrue(it.chapters.all { chapter -> chapter.body.isEmpty() }) }
+            assertEquals(3, server.hits.get())
+            assertEquals("completed", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+            assertEquals(3, BookDatabase(ctx).use { it.load(original.id).single().chapters.size })
+        }
+    }
+
+    @Test fun pausedAndCancelledManifestSyncWaitsForExplicitRetry() = runBlocking {
+        val ctx = context()
+        val original = directBook()
+        BookDatabase(ctx).use { it.save(original) }
+        val manifestHits = AtomicInteger()
+        lateinit var sync: OnlineLibrarySync
+        Server { path ->
+            if (path.contains("/version")) version("r2", 3)
+            else {
+                if (manifestHits.incrementAndGet() == 1) sync.cancel(original.id)
+                directory("r2", 991, 992, 993)
+            }
+        }.use { server ->
+            sync = OnlineLibrarySync(ctx, server.client)
+            sync.setSettings(OnlineSyncSettings(automatic = false, unmeteredOnly = false))
+            sync.sync(listOf(original)) { fail("已暂停") }
+            assertEquals(0, manifestHits.get())
+            assertEquals("paused", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+            sync.setSettings(OnlineSyncSettings(automatic = true, unmeteredOnly = false))
+            sync.sync(listOf(original)) { fail("已取消") }
+            assertEquals("cancelled", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+            val reopened = OnlineLibrarySync(ctx, server.client)
+            reopened.sync(listOf(original)) { fail("自动检查不应恢复已取消的任务") }
+            assertEquals(1, manifestHits.get())
+            assertEquals(original, BookDatabase(ctx).use { it.load(original.id).single() })
+            reopened.sync(listOf(original), retry = true) { assertEquals("r2", it.activeRevision) }
+            assertEquals(2, manifestHits.get())
+            assertEquals("completed", OnlineLibrarySync.statuses.value.getValue(original.id).state)
+        }
     }
 
     private fun directManifest(book: Book, body: String): JSONObject = JSONObject().put("bookId", 77)

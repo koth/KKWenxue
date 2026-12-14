@@ -13,7 +13,8 @@ export function chapterArtifacts(chapter: ChapterRef | null, jobs: any[]): any[]
     for (const item of job.chapters || []) {
       if (item.chapter_id !== chapter.id || item.revision_id !== chapter.current_revision || !item.artifact_id) continue;
       if (!result.some((a) => a.id === item.artifact_id))
-        result.push({ id: item.artifact_id, complete: job.kind !== "preview" });
+        result.push({ id: item.artifact_id, complete: job.kind !== "preview",
+          ...(job.preview_segment_number ? { preview_segment_number: job.preview_segment_number } : {}) });
     }
   }
   for (const artifact of chapter.artifacts || [])

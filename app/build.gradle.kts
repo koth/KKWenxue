@@ -13,13 +13,13 @@ val localTtsVoiceAssets = listOf(
     Triple("说书先生", "说书先生.mp3", "说书先生.txt") to "说书先生.codes.npy",
     Triple("青年说书人", "青年说书人.mp3", "青年说书人.txt") to "青年说书人.codes.npy",
     Triple("沉稳青年", "沉稳青年.mp3", "沉稳青年.txt") to "沉稳青年.codes.npy",
-    Triple("利落说书人", "利落说书人.mp3", "利落说书人.txt") to "利落说书人.codes.npy",
+    Triple("利落说书人", "任公2.mp3", "任公2.txt") to "任公2.codes.npy",
     Triple("干练说书人", "干练说书人.mp3", "干练说书人.txt") to "干练说书人.codes.npy"
 )
 // Android local synthesis only consumes the encoded code files. Keep the source
 // MP3/TXT files in sounds for regeneration and reference metadata, but package
 // only the .codes.npy payload for the built-in presets.
-val localTtsVoiceCodeAssets = listOf("新派说书人.codes.npy")
+val localTtsVoiceCodeAssets = listOf("新派说书人.codes.npy", "说书人3.codes.npy")
 
 android {
     namespace = "com.kkwenxue.shanye"
@@ -29,8 +29,8 @@ android {
         applicationId = "com.kkwenxue.shanye"
         minSdk = 26
         targetSdk = 35
-        versionCode = 66
-        versionName = "0.9.46"
+        versionCode = 71
+        versionName = "0.9.51"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -80,7 +80,7 @@ val validateEmbeddedLinChuan = tasks.register("validateEmbeddedLinChuan") {
                 "缺少预编码声线：${encoded.absolutePath}"
             }
         }
-        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人、沉稳青年、利落说书人、干练说书人、新派说书人")
+        logger.lifecycle("已绑定本地声线：林川、说书先生、青年说书人、沉稳青年、利落说书人、干练说书人、新派说书人、说书人3")
     }
 }
 
@@ -102,6 +102,9 @@ val syncEmbeddedLocalTtsAssets = tasks.register<Sync>("syncEmbeddedLocalTtsAsset
         rename { name ->
             when (name) {
                 "干练说书人.codes.npy" -> "GanLianShuoShuRen.codes.npy"
+                "青年说书人.codes.npy" -> "QingNianShuoShuRen.codes.npy"
+                "任公2.codes.npy" -> "RenGong2.codes.npy"
+                "说书人3.codes.npy" -> "ShuoShuRen3.codes.npy"
                 "新派说书人.codes.npy" -> "XinPaiShuoShuRen.codes.npy"
                 else -> name
             }

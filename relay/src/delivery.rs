@@ -117,10 +117,16 @@ pub(crate) async fn request_transfer(
     if info.expires_at <= now() {
         return Err(ApiError(StatusCode::GONE, "结果已过期，请重新合成".into()));
     }
-    if info.relay_state == "ready"
-        || info.relay_state == "queued"
-        || info.relay_state == "uploading"
-    {
+    if info.relay_state == "ready" {
+        // A new consumer may still be preparing its download.
+        db.execute(
+            "UPDATE tasks SET cache_served_at=NULL WHERE id=? AND cache_served_at IS NOT NULL",
+            [&id],
+        )
+        .map_err(db_error)?;
+        return Ok(Json(summary(task)));
+    }
+    if info.relay_state == "queued" || info.relay_state == "uploading" {
         return Ok(Json(summary(task)));
     }
     if info.direct.is_none() {

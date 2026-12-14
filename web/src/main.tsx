@@ -15,6 +15,8 @@ type Chapter = {
   same_number_order: number;
   artifacts: any[];
 };
+type PreviewPassage = { id: string; number: number; estimated_seconds: number; text: string };
+const previewLabel = (number?: number) => number ? `第 ${number} 段试听` : "开头试听";
 const labels: Record<string, string> = {
   queued: "排队中",
   running: "合成中",
@@ -272,6 +274,9 @@ function App() {
     [expression, setExpression] = useState(""),
     [ambiguous, setAmbiguous] = useState<any[]>([]),
     [current, setCurrent] = useState<Chapter | null>(null);
+  const previewChapterId = current?.id || selected[0] || "";
+  const [passageId, setPassageId] = useState("");
+  const [passagePlan, setPassagePlan] = useState<{key: string; items: PreviewPassage[]} | null>(null);
   const [presets, setPresets] = useState<any[]>([]),
     [preset, setPreset] = useState(""),
     [voices, setVoices] = useState<any[]>([]),
@@ -353,6 +358,16 @@ function App() {
     } finally {
       setBusy(false);
       setWaiting(!!pending());
+    }
+  }
+  const explicitPreset = useRef("");
+  function choosePreset(id: string) {
+    explicitPreset.current = id;
+    setPreset(id);
+  }
+  function applyEngineDefault(engine: string) {
+    if (serverPresetDefaults[engine]) {
+      setPreset((current) => current && current === explicitPreset.current ? current : serverPresetDefaults[engine]);
     }
   }
   const localTts = health?.models?.local_tts;
@@ -483,10 +498,11 @@ function App() {
       setCloneReady(v.voice_cloning === true);
       setReferenceUpload(v.reference_upload === true);
       setPreset((current) => {
-        if (items.some((item: any) => item.id === current && presetReadyForCurrentEngine(item))) {
+        if (current === explicitPreset.current && items.some((item: any) => item.id === current && presetReadyForCurrentEngine(item))) {
           return current;
         }
-        const preferred = v.default_preset_id;
+        const engine = connected ? selectedServerEngine || v.engine : activeLocalEngine;
+        const preferred = v.default_preset_ids?.[engine] || v.default_preset_id;
         if (preferred && items.some((item: any) => item.id === preferred && presetReadyForCurrentEngine(item))) {
           return preferred;
         }
@@ -555,11 +571,11 @@ function App() {
         const r = await api(`/api/v1/revisions/${m.source_revision}`);
         if (active) {
           setManifest(m);
-          setRevision(r);
+          setRevision({ ...r, chapter_id: m.chapter_id });
         }
       } else if (current) {
         const r = await api(`/api/v1/revisions/${current.current_revision}`);
-        if (active) setRevision(r);
+        if (active) setRevision({ ...r, chapter_id: current.id });
       } else if (active) setRevision(null);
     }
     load().catch((e) => {
@@ -572,6 +588,22 @@ function App() {
       active = false;
     };
   }, [artifact, current?.current_revision]);
+  const passageRequest = !connected && book && previewChapterId && preset && activeLocalEngine
+    ? JSON.stringify({book_id: book, chapter_id: previewChapterId, local_engine: activeLocalEngine,
+        voice_preset_version_id: preset, export: {speed}, revision_id: current?.current_revision})
+    : "";
+  useEffect(() => {
+    if (!passageRequest) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api("/api/v1/local-preview-passages", JSON.parse(passageRequest))
+        .then(({items}) => { if (active) setPassagePlan({key: passageRequest, items}); })
+        .catch((e) => { if (active) setError(e.message); });
+    }, 120);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [passageRequest]);
+  const passages = passagePlan?.key === passageRequest ? passagePlan.items : null;
+  const passage = passages?.find((part) => part.id === passageId) || passages?.[0];
   const isClone = speaker.startsWith("clone:");
   const currentVoice = voices.find((v) => v.speaker === speaker);
   const builtinPresets = presets.filter((p) => p.builtin);
@@ -607,9 +639,10 @@ function App() {
   const localOfflineReady =
     !connected && localTts?.engines?.[activeLocalEngine]?.available === true;
   const previewReady = connected || localOfflineReady;
-  const activeSentence = manifest?.cues.find(
+  const activeCue = manifest?.cues.find(
     (c: any) => time * 1000 >= c.start_ms && time * 1000 < c.end_ms,
-  )?.sentence_index;
+  );
+  const activeSentence = activeCue?.sentence_index;
   const artifacts = chapterArtifacts(current, jobs);
   const artifactIsAvailable = artifacts.some((item) => item.id === artifact);
   useEffect(() => {
@@ -644,7 +677,7 @@ function App() {
     });
     const p = await api("/api/v1/presets");
     setPresets(p.items);
-    setPreset(v.id);
+    choosePreset(v.id);
     setNotice("已保存为新的预设版本");
   }
   async function uploadVoiceClone() {
@@ -658,26 +691,26 @@ function App() {
     );
     const p = await api("/api/v1/presets");
     setPresets(p.items);
-    setPreset(result.id);
+    choosePreset(result.id);
     setNotice(result.message);
   }
   async function submit(preview = false) {
     if (dirty) throw Error("请先保存修改后的声音为新预设");
-    const chosen = preview
-      ? current
-        ? [current.id]
-        : selected.slice(0, 1)
-      : selected;
+    const chosen = preview ? [previewChapterId].filter(Boolean) : selected;
     if (!chosen.length) throw Error("请先选择章节");
     const request = {
       ...payload,
       chapter_ids: chosen,
       ...(preview && localOfflineReady
-        ? { local_only: true, local_engine: activeLocalEngine }
+        ? { local_only: true, local_engine: activeLocalEngine,
+            ...(passage ? { preview_passage_id: passage.id } : {}) }
         : {}),
     };
     const v = await mutate(preview ? "/api/v1/previews" : "/api/v1/jobs", request);
-    setNotice(`已提交${preview ? "试听" : "合成"} · ${v.id.slice(0, 8)}`);
+    const label = preview && localOfflineReady && passage
+      ? previewLabel(passage.number)
+      : preview ? "试听" : "合成";
+    setNotice(`已提交${label} · ${v.id.slice(0, 8)}`);
     await refresh();
   }
   async function control(j: any, action: string) {
@@ -715,13 +748,30 @@ function App() {
   }
   function seek(sentence: number) {
     const cue = manifest?.cues.find((c: any) => c.sentence_index === sentence);
-    if (cue && audio.current) {
-      audio.current.currentTime = cue.start_ms / 1000;
+    if (cue) playAt(cue.start_ms);
+  }
+  function playAt(ms: number) {
+    if (audio.current) {
+      audio.current.currentTime = ms / 1000;
       void audio.current.play().catch(() => {});
     }
   }
   function textView() {
-    if (!revision) return null;
+    if (!revision || revision.chapter_id !== current?.id) return null;
+    if (manifest?.preview_segment_number) {
+      const source = revision.canonical_text;
+      let end = 0;
+      const spans = manifest.cues.filter((cue: any) => cue.kind === "body").map((cue: any) => {
+        const before = source.slice(end, cue.start_utf16);
+        end = cue.end_utf16;
+        return <React.Fragment key={cue.start_utf16}>
+          {before}
+          <span className={`seekable ${activeCue === cue ? "spoken" : ""}`}
+            onClick={() => playAt(cue.start_ms)}>{source.slice(cue.start_utf16, end)}</span>
+        </React.Fragment>;
+      });
+      return <>{spans}{source.slice(end)}</>;
+    }
     const sentences = new Map<number, { start: number; end: number }>();
     revision.segments.forEach((s: any) =>
       sentences.set(s.sentence_index, {
@@ -1015,7 +1065,10 @@ function App() {
                 <button onClick={() => openChapter(c)}>
                   <b>{c.title}</b>
                   <small>
-                    {c.characters.toLocaleString()} 字 · {c.segments} 段
+                    {c.characters.toLocaleString()} 字
+                    {localOfflineReady
+                      ? (c.id === previewChapterId && passages?.length ? ` · ${passages.length} 段试听` : "")
+                      : ` · ${c.segments} 段`}
                     {c.same_number_order > 1
                       ? ` · 同号 ${c.same_number_order}`
                       : ""}
@@ -1083,7 +1136,7 @@ function App() {
                 : manifest
                 ? manifest.complete
                   ? "完整章节"
-                  : "开头试听"
+                  : previewLabel(manifest.preview_segment_number)
                 : "UTF-16 原文同步"}
             </span>
           </div>
@@ -1102,7 +1155,7 @@ function App() {
                     <p className="reading-info">
                       {manifest
                         ? `当前版本 ${artifact.slice(0, 8)} · ${presets.find((p) => p.speaker === manifest.profile?.speaker)?.name || "旁白"} · 成品 ${manifest.speed}×`
-                        : "选择音色后，先听听这一章的开头。"}
+                        : localOfflineReady ? "选择音色和试听段落。" : "选择音色后，先听听这一章的开头。"}
                     </p>
                     <div className="novel-text">{textView()}</div>
                   </>
@@ -1121,7 +1174,7 @@ function App() {
                         >
                           <Icon name="wave" />
                           <span>
-                            {a.complete ? "完整章节" : "试听片段"}
+                            {a.complete ? "完整章节" : a.preview_segment_number ? previewLabel(a.preview_segment_number) : "试听片段"}
                             <small>
                               {a.id.slice(0, 12)}
                               {a.duration_ms
@@ -1242,7 +1295,10 @@ function App() {
               <select
                 aria-label="离线试听引擎"
                 value={activeLocalEngine}
-                onChange={(e) => setLocalEngine(e.target.value)}
+                onChange={(e) => {
+                  applyEngineDefault(e.target.value);
+                  setLocalEngine(e.target.value);
+                }}
               >
                 {localEngineChoices.map((engine) => (
                   <option key={engine.id} value={engine.id} disabled={!engine.available}>
@@ -1260,13 +1316,7 @@ function App() {
                 value={selectedServerEngine || serverEngine}
                 onChange={(e) => {
                   const next = e.target.value;
-                  const previous = selectedServerEngine || serverEngine;
-                  setPreset((current) => {
-                    // Preserve a deliberate custom voice; replace only the
-                    // previous engine's default with the new engine default.
-                    if (current && current !== serverPresetDefaults[previous]) return current;
-                    return serverPresetDefaults[next] || current;
-                  });
+                  applyEngineDefault(next);
                   setSelectedServerEngine(next);
                 }}
               >
@@ -1284,7 +1334,7 @@ function App() {
             <select
               aria-label="旁白预设"
               value={preset}
-              onChange={(e) => setPreset(e.target.value)}
+              onChange={(e) => choosePreset(e.target.value)}
             >
               {!!builtinPresets.length && (
                 <optgroup label={`默认音色 · ${builtinPresets.length} 种`}>
@@ -1463,6 +1513,20 @@ function App() {
               </b>
             </span>
           </div>
+          {localOfflineReady && passages && passage && (
+            <label className="field-label">
+              试听段落 · 每段约 1 分钟
+              <select aria-label="试听段落" value={passage.id}
+                onChange={(event) => setPassageId(event.target.value)}>
+                {passages.map((part) => (
+                  <option key={part.id} value={part.id}>
+                    第 {part.number} 段{part.number === 1 ? "（含章名）" : ""} · 约 {part.estimated_seconds} 秒 · {part.text.slice(0, 20)}{part.text.length > 20 ? "…" : ""}
+                  </option>
+                ))}
+              </select>
+              <span className="preview-excerpt">{passage.text}</span>
+            </label>
+          )}
           <button
             className="preview-button"
             disabled={
@@ -1470,12 +1534,13 @@ function App() {
               !book ||
               dirty ||
               !previewReady ||
+              (localOfflineReady && !passages) ||
               (!current && !selected.length)
             }
             onClick={() => run(() => submit(true))}
           >
             <Icon name="play" size={17} />
-            {localOfflineReady ? "本地离线试听" : "先试听一段"}
+            {localOfflineReady ? passage ? `试听第 ${passage.number} 段` : "本地离线试听" : "先试听一段"}
           </button>
           <button
             className="primary"
@@ -1521,7 +1586,7 @@ function App() {
                   {j.kind === "bundle"
                     ? "章节下载包"
                     : j.kind === "preview"
-                      ? "开头试听"
+                      ? previewLabel(j.preview_segment_number)
                       : `${j.chapters.length} 章合成`}
                   <small>
                     {j.config.preset_name || "ZIP"} · {j.id.slice(0, 8)}

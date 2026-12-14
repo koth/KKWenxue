@@ -142,15 +142,22 @@ class SynthesisRelayInstrumentedTest {
         }
         clean()
     }
-    @Test fun bothEnginesUseXinPaiByDefaultAndAcceptExplicitVoiceChoices() {
-        val xinPai = "clone-xinpaishuoshuren-zonos3-v1"
-        for (engine in listOf(SynthesisPayload.DEFAULT_ENGINE, SynthesisPayload.OMNIVOICE_ENGINE)) {
+    @Test fun enginesUseTheirOwnDefaultAndAcceptExplicitVoiceChoices() {
+        val defaults = listOf(
+            Triple(SynthesisPayload.DEFAULT_ENGINE, "clone-xinpaishuoshuren-zonos3-v1", "新派说书人"),
+            Triple(SynthesisPayload.OMNIVOICE_ENGINE, "clone-nianqingshuoshuren-zonos3-v3", "青年说书人"),
+        )
+        assertEquals(SynthesisPayload.QINGNIAN_VOICE_ID,
+            SynthesisPayload.currentVoiceId("clone-nianqingshuoshuren-zonos3-v2"))
+        assertEquals(SynthesisPayload.LILUO_VOICE_ID,
+            SynthesisPayload.currentVoiceId("clone-liluoshuoshuren-zonos3-v1"))
+        for ((engine, expectedId, name) in defaults) {
             val defaultVoice = SynthesisPayload.defaultVoice(engine)
-            assertEquals(xinPai, defaultVoice)
+            assertEquals(expectedId, defaultVoice)
             val defaultRequest = SynthesisPayload.create(book, listOf(0), defaultVoice,
-                "新派说书人", "voice-default", engine = engine)
+                name, "voice-default", engine = engine)
                 .getJSONObject("payload").getJSONObject("request")
-            assertEquals(xinPai, defaultRequest.getString("voice_preset_version_id"))
+            assertEquals(expectedId, defaultRequest.getString("voice_preset_version_id"))
             assertEquals(engine, defaultRequest.getString("engine"))
             val explicitRequest = SynthesisPayload.create(book, listOf(0), SynthesisPayload.GANLIAN_VOICE_ID,
                 "干练说书人", "voice-explicit", engine = engine)

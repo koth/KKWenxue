@@ -404,6 +404,7 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
                                 onRetry = { onRetrySync(book, null) },
                                 onPlan = { pendingPlan = book to it },
                                 onRollback = { pendingRollback = book },
+                                onSwitchSource = { sourceBook = book },
                                 modifier = Modifier.padding(start = 110.dp, end = 16.dp, bottom = 14.dp)
                             )
                         }
@@ -432,14 +433,14 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
         title={ Text("在线书籍更新") },
         text={ Column {
             Row(verticalAlignment=Alignment.CenterVertically) {
-                Text("自动下载新增章节", Modifier.weight(1f))
+                Text("自动更新章节目录", Modifier.weight(1f))
                 Switch(syncSettings.automatic, { onSyncSettings(syncSettings.copy(automatic=it)) })
             }
             Row(verticalAlignment=Alignment.CenterVertically) {
-                Text("仅在不限流量网络下载", Modifier.weight(1f))
+                Text("仅在不限流量网络更新", Modifier.weight(1f))
                 Switch(syncSettings.unmeteredOnly, { onSyncSettings(syncSettings.copy(unmeteredOnly=it)) })
             }
-            Text("暂停下载不影响检查更新和离线阅读。", fontSize=12.sp, color=Muted)
+            Text("正文在阅读时按章加载。暂停更新不影响检查目录和离线阅读。", fontSize=12.sp, color=Muted)
         } },
         confirmButton={ TextButton(onClick={ showSyncSettings = false }) { Text("完成") } })
     pendingPlan?.let { (book, plan) ->
@@ -447,8 +448,8 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
             onLater={ pendingPlan = null; onPostponeSync(book, plan) }, onDismiss={ pendingPlan = null })
     }
     pendingRollback?.let { book ->
-        AlertDialog(onDismissRequest={ pendingRollback = null }, title={ Text("恢复上一正文版本？") },
-            text={ Text("不会解除在线关联。同一远程版本不会自动再次安装，可以手动重试更新。") },
+        AlertDialog(onDismissRequest={ pendingRollback = null }, title={ Text("恢复上一版目录？") },
+            text={ Text("仅恢复本书的章节目录。已缓存的正文不会还原。同一版本可手动重新更新。") },
             dismissButton={ TextButton(onClick={ pendingRollback = null }) { Text("取消") } },
             confirmButton={ TextButton(onClick={ pendingRollback = null; onRollback(book) }) { Text("恢复上一版本") } })
     }
@@ -468,6 +469,7 @@ private fun Shelf(context: android.content.Context, store: ReaderStore,onOpen:(B
             context = context,
             onDismiss = { sourceBook = null },
             onSwitched = { updated ->
+                OnlineLibrarySync.clearStatus(updated.id)
                 Library.addImported(updated)
                 sourceBook = null
                 onOpen(updated)
@@ -554,9 +556,12 @@ private fun LegacyLinkDialog(legacy: Book, catalog: CatalogClient, context: andr
 
 @Composable
 internal fun OnlineShelfStatus(status: OnlineSyncStatus, onCancel: () -> Unit, onRetry: () -> Unit,
-    onPlan: (OnlineUpdatePlan) -> Unit, onRollback: () -> Unit, modifier: Modifier = Modifier) {
+    onPlan: (OnlineUpdatePlan) -> Unit, onRollback: () -> Unit, modifier: Modifier = Modifier,
+    onSwitchSource: () -> Unit = {}) {
     val label = when (status.state) {
         "checking" -> "检查中"
+        "syncing" -> "正在更新章节目录"
+        "source_issue" -> "当前书源暂不可用"
         "planning" -> "服务器正在准备更新"
         "fetching" -> "服务器正在获取正文"
         "relaying" -> "正在中转"
@@ -569,22 +574,22 @@ internal fun OnlineShelfStatus(status: OnlineSyncStatus, onCancel: () -> Unit, o
         "postponed" -> "稍后更新"
         "failed" -> "检查或更新失败"
         "cancelled" -> "已取消等待"
-        "paused" -> "待下载"
+        "paused" -> "更新已暂停"
         "rolled_back" -> "已回滚"
-        "up_to_date" -> "已是最新"
+        "up_to_date" -> "目录暂无变化"
         else -> "待检查"
     }
     Column(modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SurfaceMuted).padding(12.dp)) {
-        Text(label, fontSize = 11.sp, color = if (status.state == "failed") Danger else Accent)
-        if (status.checkedAt > 0) {
+        Text(label, fontSize = 11.sp, color = if (status.state in setOf("failed", "source_issue")) Danger else Accent)
+        if (status.checkedAt > 0 && status.state !in setOf("failed", "source_issue")) {
             val date = Instant.ofEpochMilli(status.checkedAt).atZone(ZoneId.systemDefault())
                 .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
             Text("上次成功检查 $date", fontSize=10.sp, color=Muted)
         }
-        status.latestTitle?.takeIf { it.isNotBlank() }?.let {
+        status.latestTitle?.takeIf { it.isNotBlank() && status.state in setOf("completed", "up_to_date", "needs_confirmation", "postponed") }?.let {
             Text("最新：$it", fontSize=11.sp, color=Muted, maxLines=2)
         }
-        if (status.newChapters > 0 && status.state != "completed") {
+        if (status.newChapters > 0 && status.state in setOf("needs_confirmation", "postponed")) {
             Text("比本地多 ${status.newChapters} 章", fontSize=11.sp, color=Muted)
         }
         status.message?.let { Text(it, fontSize=11.sp, color=Muted) }
@@ -594,22 +599,26 @@ internal fun OnlineShelfStatus(status: OnlineSyncStatus, onCancel: () -> Unit, o
                 modifier = Modifier.fillMaxWidth().padding(top = 5.dp), color = Accent, trackColor = Rule)
         }
         when (status.state) {
-            "checking", "planning", "fetching", "relaying", "downloading" ->
+            "checking", "syncing", "planning", "fetching", "relaying", "downloading" ->
                 TextButton(onClick=onCancel) { Text("取消等待") }
+            "source_issue" -> {
+                TextButton(onClick=onSwitchSource) { Text("切换来源") }
+                TextButton(onClick=onRetry) { Text("重新检查") }
+            }
             "failed", "cancelled", "paused", "available", "rolled_back" ->
                 TextButton(onClick=onRetry) { Text("重试更新") }
             "needs_confirmation", "postponed" -> if (plan != null) {
                 TextButton(onClick={ onPlan(plan) }) { Text("查看更新计划") }
             }
         }
-        if (status.canRollback && status.state in setOf("completed", "up_to_date", "needs_confirmation", "postponed", "failed")) {
-            TextButton(onClick=onRollback) { Text("回滚正文") }
+        if (status.canRollback && status.state in setOf("completed", "up_to_date", "needs_confirmation", "postponed")) {
+            TextButton(onClick=onRollback) { Text("回滚目录") }
         }
     }
 }
 
 @Composable
-private fun SourceSwitchDialog(
+internal fun SourceSwitchDialog(
     book: Book,
     catalog: CatalogClient,
     context: android.content.Context,
@@ -622,6 +631,7 @@ private fun SourceSwitchDialog(
     var busy by remember { mutableStateOf(false) }
     var checkingSource by remember { mutableStateOf<String?>(null) }
     var resolvedCatalogBookId by remember(book.id) { mutableStateOf<Long?>(null) }
+    var shorterDirectory by remember(book.activeRevision, selected) { mutableStateOf<Book?>(null) }
     val scope = rememberCoroutineScope()
     val currentSourceKey = book.catalogSourceKey
     LaunchedEffect(book.id, book.catalogBookId, currentSourceKey) {
@@ -664,14 +674,14 @@ private fun SourceSwitchDialog(
                 }
                 sources.forEach { source ->
                     Row(
-                        Modifier.fillMaxWidth().clickable(enabled = source.available) { selected = source.sourceKey }
+                        Modifier.fillMaxWidth().clickable(enabled = source.available && !busy) { selected = source.sourceKey }
                             .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(
                             selected == source.sourceKey,
                             { selected = source.sourceKey },
-                            enabled = source.available
+                            enabled = source.available && !busy
                         )
                         Column {
                             Text("${source.displayName}（${source.sourceKey}）")
@@ -679,13 +689,15 @@ private fun SourceSwitchDialog(
                                 when {
                                     source.state == "mismatch" ->
                                         "来源信息与《${book.title}》不匹配，已禁止切换"
+                                    !source.enabled -> "来源已停用"
+                                    source.state == "stale" -> "章节目录有冲突，等待书源恢复"
                                     source.available -> "${source.title} · ${source.author}"
                                     else -> "本书暂无此来源"
                                 },
                                 fontSize = 11.sp,
                                 color = if (source.available) Muted else Color(0xFFAA5544)
                             )
-                            if (!source.available) {
+                            if (!source.available && source.enabled && source.state !in setOf("stale", "rejected", "disabled")) {
                                 TextButton(
                                     enabled = !busy,
                                     onClick = {
@@ -724,6 +736,11 @@ private fun SourceSwitchDialog(
                 }
                 error?.let { Text(it, Modifier.padding(top = 8.dp), color = Color(0xFFAA5544)) }
                 if (busy) Text("正在加载新来源目录…", Modifier.padding(top = 8.dp), color = Accent)
+                shorterDirectory?.let { candidate ->
+                    Text("新来源只有 ${candidate.chapters.size} 章，当前目录有 ${book.chapters.size} 章。" +
+                        "新来源末章为《${candidate.chapters.last().title}》。切换后，缺少的章节将不再显示。",
+                        Modifier.padding(top = 8.dp), color = Danger, fontSize = 12.sp)
+                }
             }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") } },
@@ -748,11 +765,15 @@ private fun SourceSwitchDialog(
                             latestChapterId = book.remoteLatestChapterId,
                             sourceKey = source
                         )
-                        val switched = downloadCatalogBook(context, catalog, item)
+                        val switched = shorterDirectory ?: downloadCatalogBook(context, catalog, item)
                             .copy(id = book.id, legacyBookId = book.legacyBookId)
+                        if (shorterDirectory == null && switched.chapters.size < book.chapters.size) {
+                            shorterDirectory = switched
+                            return@launch
+                        }
                         val saved = withContext(Dispatchers.IO) {
                             BookDatabase(context.applicationContext).use { db ->
-                                db.save(switched)
+                                db.save(switched, book.activeRevision)
                                 db.load(book.id).firstOrNull() ?: switched
                             }
                         }
@@ -765,21 +786,22 @@ private fun SourceSwitchDialog(
                         busy = false
                     }
                 }
-            }) { Text("切换") }
+            }) { Text(if (shorterDirectory != null) "仍然切换" else "切换") }
         }
     )
 }
 
 @Composable
 internal fun OnlinePlanDialog(plan: OnlineUpdatePlan, onConfirm: () -> Unit, onLater: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(onDismissRequest=onDismiss, title={ Text("确认正文更新") },
+    AlertDialog(onDismissRequest=onDismiss, title={ Text("确认目录更新") },
         text={ Column(Modifier.heightIn(max=340.dp).verticalScroll(rememberScrollState())) {
-            Text("更新会改动已有章节或顺序。旧版本可以回滚。")
-            Text("预计下载 ${"%.1f".format(plan.bytes / 1024.0)} KB")
+            Text("更新会改动已有章节或顺序。可回滚目录，已失效的正文缓存需重新加载。")
+            if (plan.bytes > 0) Text("预计下载 ${"%.1f".format(plan.bytes / 1024.0)} KB")
             if (plan.reordered) Text("章节位置或顺序有变化")
             listOf("新增" to plan.added, "变更" to plan.modified, "删除" to plan.deleted).forEach { (label, titles) ->
                 Text("$label ${titles.size} 章", Modifier.padding(top=8.dp), fontWeight=FontWeight.Medium)
-                titles.forEach { Text(it, fontSize=12.sp) }
+                titles.take(20).forEach { Text(it, fontSize=12.sp) }
+                if (titles.size > 20) Text("另有 ${titles.size - 20} 章", fontSize=12.sp)
             }
         } },
         dismissButton={ TextButton(onClick=onLater) { Text("稍后") } },

@@ -134,6 +134,8 @@ class MainActivity : ComponentActivity() {
             val syncSettings by onlineSync.settings.collectAsState()
             val onlineStatuses by OnlineLibrarySync.statuses.collectAsState()
             fun installUpdated(book: Book) {
+                val current = Library.books.firstOrNull { it.id == book.id } ?: return
+                if (current.catalogSourceKey != null && current.catalogSourceKey != book.catalogSourceKey) return
                 Library.addImported(book)
                 refreshAudio()
             }
@@ -210,10 +212,12 @@ class MainActivity : ComponentActivity() {
                     }
                 } else {
                     HomeScreen(store, onOpen = { book -> store.open(book); readingId = book.id }, onRemove = { book ->
+                        onlineSync.cancel(book.id)
                         scope.launch(Dispatchers.IO) {
                             BookDatabase(applicationContext).use { it.deleteBook(book.id) }
                             audioLibrary.deleteBook(book.id)
                             withContext(Dispatchers.Main) {
+                                OnlineLibrarySync.clearStatus(book.id)
                                 store.removeBook(book.id)
                                 Library.books.removeAll { it.id == book.id }
                                 refreshAudio()

@@ -78,6 +78,7 @@ data class CatalogManifest(
     val chapters: List<CatalogChapterRef>,
     val nextCursor: Int?,
     val sourceKey: String? = null,
+    val externalBookId: String? = null,
 )
 
 data class CatalogChapterContent(
@@ -335,18 +336,28 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         return CatalogManifest(value.getLong("bookId"), value.getString("revision"),
             value.optInt("chapterCount", chapters.size), chapters,
             value.optInt("nextCursor").takeIf { value.has("nextCursor") && !value.isNull("nextCursor") },
-            value.optString("sourceKey").takeIf { it.isNotBlank() })
+            (value.opt("sourceKey") as? String)?.takeIf { it.isNotBlank() },
+            (value.opt("externalBookId") as? String)?.takeIf { it.isNotBlank() })
     }
 
-    fun completeManifest(id: Long, sourceKey: String? = null): CatalogManifest {
+    fun completeManifest(id: Long, sourceKey: String? = null, expected: CatalogVersion? = null): CatalogManifest {
         var cursor: Int?=null
         var first: CatalogManifest?=null
         val refs=mutableListOf<CatalogChapterRef>()
         val cursors=mutableSetOf<Int>()
         do {
-            val page=manifest(id,cursor,500,first?.revision,sourceKey)
+            val page = manifest(id, cursor, 500, first?.revision ?: expected?.remoteRevision, sourceKey)
             if(first==null)first=page
-            require(page.bookId==id && page.revision==first.revision && page.chapterCount==first.chapterCount) { "章节目录在下载时变化，请重试" }
+            require(page.bookId == id && page.revision.isNotBlank() && page.chapterCount in 1..100000 &&
+                page.sourceKey == first.sourceKey && page.externalBookId == first.externalBookId &&
+                (sourceKey == null || page.sourceKey == null || page.sourceKey == sourceKey) &&
+                (expected?.externalBookId == null || page.externalBookId == null ||
+                    expected.externalBookId == page.externalBookId)) { "章节目录与所选书源不匹配" }
+            if (page.revision != first.revision || page.chapterCount != first.chapterCount ||
+                (expected != null && (page.revision != expected.remoteRevision ||
+                    page.chapterCount.toLong() != expected.chapterCount))) {
+                throw ChapterManifestChanged("章节目录在下载时变化，请重试")
+            }
             require(page.chapters.all {
                 it.chapterId > 0 && it.sourceId > 0 && it.title.isNotBlank()
             }) { "章节目录格式无效" }
@@ -368,7 +379,8 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         val ordered = normalized.sortedBy { it.index }
         val indexes = ordered.map { it.index }
         val expectedIndexes = 0 until manifest.chapterCount
-        val missingIndex = expectedIndexes.firstOrNull { it !in indexes }
+        val uniqueIndexes = indexes.toHashSet()
+        val missingIndex = expectedIndexes.firstOrNull { it !in uniqueIndexes }
         val duplicateIndex = indexes.groupingBy { it }.eachCount()
             .entries.firstOrNull { it.value > 1 }?.key
         require(ordered.isNotEmpty() && ordered.size == manifest.chapterCount) {
@@ -486,12 +498,14 @@ class CatalogClient(private val baseUrl: String = BASE_URL) {
         }.orEmpty()
         val item = request("/v1/catalog/books/$id/version$suffix")
         return CatalogVersion(
-            bookId = item.optLong("bookId", id),
+            bookId = item.getLong("bookId"),
             latestChapterId = item.optLong("latestChapterId"),
             chapterCount = item.optLong("chapterCount"),
-            remoteRevision = item.optString("remoteRevision"),
+            remoteRevision = (item.opt("remoteRevision") as? String).orEmpty(),
             lastUpdate = item.optString("lastUpdateAt"),
-            latestChapter = item.optString("latestChapter")
+            latestChapter = item.optString("latestChapter"),
+            sourceKey = item.opt("sourceKey") as? String,
+            externalBookId = item.opt("externalBookId") as? String
         )
     }
 
@@ -783,5 +797,7 @@ data class CatalogVersion(
     val chapterCount: Long,
     val remoteRevision: String,
     val lastUpdate: String,
-    val latestChapter: String
+    val latestChapter: String,
+    val sourceKey: String? = null,
+    val externalBookId: String? = null
 )

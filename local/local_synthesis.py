@@ -27,6 +27,7 @@ import platform
 
 import numpy as np
 
+from .preview_passages import preview_passages, speech_units
 from server.text_normalization import normalize_tts_text
 from tts.common import digest, file_digest, has_spoken_content
 
@@ -35,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL_ENGINE = "zonos3-mini-ggml-cpu-offline-server-v2"
 OMNIVOICE_ENGINE = "omnivoice-0.2.1-offline"
 LIBRA_ENGINE = "libra-tts-0.1.1-offline"
+ZONOS_PREVIEW_MAX_TOKENS = 1800  # 15 codec frames/s, including headroom for slower voices.
 LIBRA_STYLES = {
     "warm",
     "cheerful",
@@ -491,7 +493,7 @@ class LocalSynthesisEngine:
                 "--zac-threads",
                 "1",
                 "--max",
-                "800",
+                str(ZONOS_PREVIEW_MAX_TOKENS),
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -559,7 +561,7 @@ class LocalSynthesisEngine:
             "language": "cmn",
             "speaker_mode": "reference",
             "speaker_reference_codes": codes.astype(np.int64).tolist(),
-            "max_tokens": 800,
+            "max_tokens": ZONOS_PREVIEW_MAX_TOKENS,
             "laci": True,
             "short_text": "auto",
             "stream": False,
@@ -757,47 +759,37 @@ class LocalSynthesisEngine:
         )
 
     @staticmethod
-    def _preview_text(chapter):
-        title = re.sub(r"[《》〈〉「」『』【】（）()［］\[\]]", "", chapter["title"]).strip()
-        title = re.sub(r"[。！？!?…]+$", "", title)
-        pieces = [
-            item["spoken_text"].strip()
-            for item in chapter.get("segments", [])
-            if item.get("sentence_index", -1) >= 0
-            and has_spoken_content(item.get("spoken_text", ""))
-        ]
-        body = ""
-        for piece in pieces:
-            if len(body) >= 220:
-                break
-            body += piece
-        body = body[:240]
-        # Keep the source text and UTF-16 cues unchanged, but send the same
-        # punctuation-normalized form that the server uses to the tokenizer.
-        # In particular, stacked book-title/bracket marks must not become
-        # accidental model input or a long run of pause tokens.
-        title = normalize_tts_text(title)
-        body = normalize_tts_text(body)
-        if title and body:
-            return f"{title}。{body}"
-        return title or body
+    def _passages(chapter, engine, entry, export):
+        speed = float((export or {}).get("speed", 1))
+        rate = 3.6
+        if engine == OMNIVOICE_ENGINE:
+            if entry.get("text") and entry.get("audio"):
+                try:
+                    import soundfile as sf
+                    reference = entry["text"].read_text(encoding="utf-8")
+                    duration = sf.info(entry["audio"]).duration
+                    if duration > 0 and has_spoken_content(reference):
+                        rate = speech_units(reference) / duration
+                except (ImportError, OSError, RuntimeError):
+                    pass
+        elif engine == LIBRA_ENGINE:
+            rate = 3.2
+            speed = 1.15 if speed >= 1.15 else 0.9 if speed <= 0.9 else 1.0
+        else:
+            speed = 1.0  # The native ZONOS3 preview runs at its recorded pace.
+        return preview_passages(chapter, units_per_second=rate, speed=speed)
+
+    def preview_choices(self, payload, library, voice_catalog):
+        chapter = library.payload(payload["book_id"], [payload["chapter_id"]])[0]
+        entry = voice_catalog.entry(payload.get("voice_preset_version_id", "")) or {}
+        groups = self._passages(chapter, payload.get("local_engine") or self.default_engine,
+                                entry, payload.get("export"))
+        return {"items": [part.summary(i) for i, part in enumerate(groups, 1)]}
 
     @staticmethod
-    def _cue_specs(chapter):
-        selected = [
-            item
-            for item in chapter.get("segments", [])
-            if item.get("sentence_index", -1) >= 0
-            and has_spoken_content(item.get("spoken_text", ""))
-        ]
-        body = []
-        chars = 0
-        for item in selected:
-            body.append(item)
-            chars += len(item.get("spoken_text", ""))
-            if chars >= 220:
-                break
-        return body
+    def _preview_title(chapter):
+        title = re.sub(r"[《》〈〉「」『』【】（）()［］\[\]]", "", chapter["title"]).strip()
+        return normalize_tts_text(re.sub(r"[。！？!?…]+$", "", title))
 
     @staticmethod
     def _public_job(job):
@@ -860,11 +852,30 @@ class LocalSynthesisEngine:
             raise ValueError(f"本地音色「{entry['name']}」{entry['ready_reason']}")
         if engine == LIBRA_ENGINE and not entry.get("libra_ready"):
             raise ValueError(f"本地音色「{entry['name']}」不是 Libra-TTS 内置音色")
-        with self.lock:
-            for existing in self.jobs.values():
-                if existing.get("_idempotency_key") == key:
-                    return existing["id"]
         chapter = library.payload(payload["book_id"], chapter_ids)[0]
+        passage_id = payload.get("preview_passage_id")
+        segment_id = payload.get("preview_segment_id")
+        groups = self._passages(chapter, engine, entry, payload.get("export"))
+        number = None
+        if segment_id is not None and passage_id is None:
+            # An older workbench may still retry its original single-row request.
+            body = [item for group in groups for item in group.items if item["id"] == segment_id]
+            if not body:
+                raise ValueError("所选试听段落已失效，请重新选择")
+            number = body[0]["segment_index"] + 1
+            title = ""
+        else:
+            selected = next(((i, group) for i, group in enumerate(groups, 1)
+                             if passage_id is None or group.id == passage_id), None)
+            if passage_id is not None and selected is None:
+                raise ValueError("试听分段已变化，请重新选择")
+            number, group = selected or (None, None)
+            body = group.items if group else []
+            title = self._preview_title(chapter) if number in (None, 1) else ""
+        spoken_body = normalize_tts_text("".join(item["spoken_text"].strip() for item in body))
+        text = "。".join(piece for piece in (title, spoken_body) if piece)
+        if not text:
+            raise ValueError("章节没有可朗读的正文")
         job_id = "local-" + uuid.uuid4().hex
         chapter_ref = {
             "chapter_id": chapter["id"],
@@ -891,15 +902,25 @@ class LocalSynthesisEngine:
             },
             "counts": {"total": 1, "completed": 0, "failed": 0, "skipped": 0, "reused": 0},
             "chapters": [chapter_ref],
+            **({"preview_segment_number": number} if number is not None else {}),
             "errors": [],
             "events": [{"seq": 1, "created": now, "event": "accepted", "data": {"engine": engine}}],
             "_idempotency_key": key,
             "_chapter": chapter,
+            "_body": body,
+            "_text": text,
+            "_title": title,
             "_entry": entry,
             "_engine": engine,
             "_process": None,
         }
         with self.lock:
+            if key:
+                for existing in self.jobs.values():
+                    if existing.get("_idempotency_key") == key:
+                        if existing["request"] != payload:
+                            raise ValueError("同一提交标识不能用于不同的试听请求")
+                        return existing["id"]
             self.jobs[job_id] = job
         threading.Thread(
             target=self._run,
@@ -914,14 +935,10 @@ class LocalSynthesisEngine:
             job = self.jobs.get(job_id)
             if not job:
                 return
-            chapter = job["_chapter"]
+            text = job["_text"]
             entry = job["_entry"]
             job["state"] = "running"
             job["updated"] = time.time()
-        text = self._preview_text(chapter)
-        if not text:
-            self._fail(job_id, "章节没有可朗读的正文")
-            return
         artifact_id = "local-artifact-" + uuid.uuid4().hex
         temporary = self.output / f".{artifact_id}.wav"
         audio = self.output / f"{artifact_id}.wav"
@@ -993,8 +1010,10 @@ class LocalSynthesisEngine:
     def _manifest(self, job, artifact_id, audio, duration_ms, text):
         chapter = job["_chapter"]
         cues = []
-        title_duration = min(1500, max(500, duration_ms // 8))
-        if chapter["title"].strip():
+        body = job["_body"]
+        title_duration = 0
+        if job["_title"]:
+            title_duration = min(duration_ms, 1500, max(500, duration_ms // 8)) if body else duration_ms
             cues.append(
                 {
                     "kind": "chapter_title",
@@ -1006,26 +1025,24 @@ class LocalSynthesisEngine:
                     "original_text": chapter["title"],
                 }
             )
-        body = self._cue_specs(chapter)
         total_chars = max(1, sum(len(item["spoken_text"]) for item in body))
-        position = title_duration if body else 0
+        position = title_duration
+        chars = 0
         for item in body:
-            share = max(1, round((duration_ms - position) * len(item["spoken_text"]) / total_chars))
-            end = min(duration_ms, position + share)
+            chars += len(item["spoken_text"])
+            end = title_duration + round((duration_ms - title_duration) * chars / total_chars)
             cues.append(
                 {
                     "kind": "body",
                     "sentence_index": item["sentence_index"],
                     "start_ms": position,
-                    "end_ms": max(position + 1, end),
+                    "end_ms": end,
                     "start_utf16": item["start_utf16"],
                     "end_utf16": item["end_utf16"],
                     "original_text": item["original_text"],
                 }
             )
             position = end
-        if body and cues[-1]["end_ms"] < duration_ms:
-            cues[-1]["end_ms"] = duration_ms
         return {
             "schema_version": 2,
             "artifact_id": artifact_id,
@@ -1049,6 +1066,7 @@ class LocalSynthesisEngine:
             "duration_ms": duration_ms,
             "speed": (job["request"].get("export") or {}).get("speed", 1.0),
             "text": text,
+            **({"preview_segment_number": job["preview_segment_number"]} if "preview_segment_number" in job else {}),
             "cues": cues,
             "title_cues": [cues[0]] if cues and cues[0]["sentence_index"] < 0 else [],
         }

@@ -700,3 +700,225 @@ async fn claim_with_wait_times_out_on_empty_queue() {
         "不应超过请求的等待时间太多"
     );
 }
+
+impl Fixture {
+    async fn cached(&self) -> String {
+        let id = self.create("tts", 0).await;
+        let task = self.claim("tts").await;
+        assert_eq!(self.publish_local(&task, b"result").await.0, StatusCode::OK);
+        self.state.db.lock().unwrap().execute(
+            "UPDATE tasks SET result_direct_json=json_set(result_direct_json,'$.expires_at',?) WHERE id=?",
+            params![now()+3600,id]).unwrap();
+        self.request(&format!("/v1/tasks/{id}/result/request"), Some(json!({})))
+            .await;
+        let transfer = self
+            .request("/v1/transfers/claim", Some(json!({"worker_id":"worker-1"})))
+            .await
+            .1;
+        assert_eq!(
+            self.upload(&transfer["task"], b"result", None).await.0,
+            StatusCode::OK
+        );
+        id
+    }
+    async fn read_result(&self, id: &str, range: Option<&str>) -> Response {
+        let mut req = Request::builder()
+            .uri(format!("/v1/tasks/{id}/result"))
+            .header("x-relay-token", "test-token");
+        if let Some(value) = range {
+            req = req.header("range", value).header(
+                "if-range",
+                format!("\"{}\"", hex::encode(Sha256::digest(b"result"))),
+            );
+        }
+        router(self.state.clone())
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+    fn age_served(&self, id: &str) -> usize {
+        self.state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE tasks SET cache_served_at=? WHERE id=? AND cache_served_at IS NOT NULL",
+                params![now() - 301, id],
+            )
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn sent_cache_becomes_refetchable_without_resynthesizing() {
+    let f = Fixture::new();
+    let id = f.cached().await;
+    let folder = f.state.temp_dir.join(&id);
+    assert_eq!(f.age_served(&id), 0);
+    let response = f.read_result(&id, None).await;
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        b"result"[..]
+    );
+    cleanup(&f.state).await;
+    assert!(folder.exists());
+    assert_eq!(f.age_served(&id), 1);
+    cleanup(&f.state).await;
+    assert!(!folder.exists());
+    let detail = f.request(&format!("/v1/tasks/{id}"), None).await.1;
+    assert_eq!(detail["result"]["relay_state"], "none");
+    assert!(detail["result"]["direct"]["token"].is_string());
+    assert_eq!(
+        detail["result"]["expires_at"],
+        detail["result"]["direct"]["expires_at"]
+    );
+    assert_eq!(detail["state"], "completed");
+    let requested = f
+        .request(&format!("/v1/tasks/{id}/result/request"), Some(json!({})))
+        .await
+        .1;
+    assert_eq!(requested["result"]["relay_state"], "queued");
+    let transfer = f
+        .request("/v1/transfers/claim", Some(json!({"worker_id":"worker-1"})))
+        .await
+        .1;
+    assert_eq!(
+        f.upload(&transfer["task"], b"result", None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(f.age_served(&id), 0);
+    assert!(f.claim("tts").await.is_null());
+}
+
+#[tokio::test]
+async fn interrupted_partial_concurrent_and_resumed_readers_are_distinct() {
+    let f = Fixture::new();
+    let id = f.cached().await;
+    let folder = f.state.temp_dir.join(&id);
+    let open = f.read_result(&id, None).await;
+    let response = f.read_result(&id, None).await;
+    response.into_body().collect().await.unwrap();
+    assert_eq!(f.age_served(&id), 1);
+    cleanup(&f.state).await;
+    assert!(folder.exists());
+    drop(open);
+    assert_eq!(f.age_served(&id), 0);
+    let partial = f.read_result(&id, Some("bytes=0-2")).await;
+    assert_eq!(
+        partial.into_body().collect().await.unwrap().to_bytes(),
+        b"res"[..]
+    );
+    assert_eq!(f.age_served(&id), 0);
+    let resumed = f.read_result(&id, Some("bytes=3-")).await;
+    assert_eq!(
+        resumed.into_body().collect().await.unwrap().to_bytes(),
+        b"ult"[..]
+    );
+    assert_eq!(f.age_served(&id), 1);
+    f.request(&format!("/v1/tasks/{id}/result/request"), Some(json!({})))
+        .await;
+    cleanup(&f.state).await;
+    assert!(folder.exists());
+    assert_eq!(f.age_served(&id), 0);
+}
+
+#[tokio::test]
+async fn expiring_source_keeps_cache_and_expired_file_waits_for_open_stream() {
+    let f = Fixture::new();
+    let id = f.cached().await;
+    let folder = f.state.temp_dir.join(&id);
+    f.read_result(&id, None)
+        .await
+        .into_body()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(f.age_served(&id), 1);
+    f.state.db.lock().unwrap().execute(
+        "UPDATE tasks SET result_direct_json=json_set(result_direct_json,'$.expires_at',?) WHERE id=?",
+        params![now()+30,id]).unwrap();
+    cleanup(&f.state).await;
+    assert!(folder.exists());
+    let active = f.read_result(&id, None).await;
+    f.state.db.lock().unwrap().execute(
+        "UPDATE tasks SET result_expires_at=1,result_direct_json=json_set(result_direct_json,'$.expires_at',1) WHERE id=?",
+        [&id]).unwrap();
+    cleanup(&f.state).await;
+    assert!(folder.exists());
+    drop(active);
+    cleanup(&f.state).await;
+    assert!(!folder.exists());
+}
+
+#[tokio::test]
+async fn expired_tts_discards_body_and_capability_but_preserves_history_and_deduplication() {
+    let f = Fixture::new();
+    let mut request = json!({"kind":"tts","dedupe_key":"tts-1","metadata":{"title":"test"},
+        "payload":{"request":{"chapter_ids":["ch"],"inline_chapters":[{"id":"ch","canonical_text":"body","segments":["sentence"]}]}}});
+    let id = f.request("/v1/tasks", Some(request.clone())).await.1["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task = f.claim("tts").await;
+    f.publish_local(&task, b"result").await;
+    cleanup(&f.state).await;
+    let path = format!("/v1/tasks/{id}");
+    assert_eq!(
+        f.request(&path, None).await.1["payload"],
+        request["payload"]
+    );
+    f.state.db.lock().unwrap().execute(
+        "UPDATE tasks SET result_expires_at=1,result_direct_json=json_set(result_direct_json,'$.expires_at',1) WHERE id=?",
+        [&id]).unwrap();
+    cleanup(&f.state).await;
+    cleanup(&f.state).await;
+    let detail = f.request(&path, None).await.1;
+    assert_eq!(detail["metadata"], request["metadata"]);
+    assert_eq!(
+        detail["payload"]["request"]["inline_chapters"],
+        json!([{"id":"ch"}])
+    );
+    assert!(detail["result"].is_null());
+    let cleared:bool=f.state.db.lock().unwrap().query_row(
+        "SELECT result_direct_json IS NULL AND result_worker_id IS NULL AND result_expires_at IS NULL FROM tasks WHERE id=?",
+        [&id],|r|r.get(0)).unwrap();
+    assert!(cleared);
+    assert_eq!(
+        f.request("/v1/tasks", Some(request.clone())).await.1["id"],
+        id
+    );
+    request["payload"]["request"]["inline_chapters"][0]["canonical_text"] = json!("different");
+    assert_eq!(
+        f.request("/v1/tasks", Some(request)).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn cleanup_respects_transfer_leases_even_for_completed_tasks() {
+    let f = Fixture::new();
+    let id = f.create("tts", 0).await;
+    let task = f.claim("tts").await;
+    f.publish_local(&task, b"result").await;
+    f.request(&format!("/v1/tasks/{id}/result/request"), Some(json!({})))
+        .await;
+    f.request("/v1/transfers/claim", Some(json!({"worker_id":"worker-1"})))
+        .await;
+    let folder = f.state.temp_dir.join(&id);
+    std::fs::create_dir(&folder).unwrap();
+    let partial = folder.join("upload.part");
+    let file = std::fs::File::create(&partial).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    drop(file);
+    cleanup(&f.state).await;
+    assert!(partial.exists());
+    f.state
+        .db
+        .lock()
+        .unwrap()
+        .execute("UPDATE tasks SET transfer_lease_until=1 WHERE id=?", [&id])
+        .unwrap();
+    cleanup(&f.state).await;
+    assert!(!partial.exists());
+}

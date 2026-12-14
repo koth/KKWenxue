@@ -121,6 +121,20 @@ class ProxyTests(unittest.TestCase):
         self.assertNotIn(self.settings.token_file.read_text(), session.decode())
         self.assertEqual(200, self.request_http("/api/v1/health")[0])
 
+    def test_local_preview_player_can_seek_to_the_end_of_a_passage(self):
+        from unittest.mock import patch
+        audio = Path(self.temp.name) / "preview.wav"
+        audio.write_bytes(bytes(range(128)))
+        with patch.object(self.proxy.local_synthesis, "artifact", return_value={"audio_path": str(audio)}):
+            path = "/api/v1/artifacts/local-artifact-sample/audio"
+            for request, start, end in [("bytes=0-", 0, 127), ("bytes=60-69", 60, 69), ("bytes=-8", 120, 127)]:
+                status, headers, data = self.request_http(path, headers={"Range": request})
+                self.assertEqual(206, status)
+                self.assertEqual("bytes", headers["Accept-Ranges"])
+                self.assertEqual(f"bytes {start}-{end}/128", headers["Content-Range"])
+                self.assertEqual(bytes(range(start, end + 1)), data)
+            self.assertEqual(416, self.request_http(path, headers={"Range": "bytes=128-"})[0])
+
     def test_foreign_origin_rejected_and_valid_idempotent_write(self):
         _, _, raw = self.request_http("/session")
         session = json.loads(raw)["session"]

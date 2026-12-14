@@ -66,6 +66,69 @@ pub struct ExternalDetail {
     pub chapters: Vec<ExternalChapter>,
 }
 
+/// Both the scheduled scanner and manual source detection must finish the
+/// same directory before they can publish it. Each page starts at ordinal 0.
+pub async fn complete_directory<F, Fut>(
+    adapter: &dyn SourceAdapter,
+    mut detail: ExternalDetail,
+    mut next: Option<usize>,
+    fetch: F,
+) -> Result<ExternalDetail, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(u16, String, String), String>>,
+{
+    let mut seen = detail
+        .chapters
+        .iter()
+        .map(|chapter| (chapter.external_chapter_id.clone(), chapter.title.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut previous = 1;
+    while let Some(page) = next {
+        if page != previous + 1 || page > 100 {
+            return Err("来源目录分页不连续".into());
+        }
+        let path = adapter
+            .directory_page_path(&detail.external_book_id, page)
+            .map_err(|e| e.message)?;
+        let (status, url, body) = fetch(path).await?;
+        adapter
+            .validate_response(status, &url, &body)
+            .map_err(|e| e.message)?;
+        let more = adapter
+            .parse_detail(&body, &detail.external_book_id)
+            .map_err(|e| e.message)?;
+        if more.title != detail.title || more.author != detail.author {
+            return Err("来源目录分页书籍不一致".into());
+        }
+        let start = detail.chapters.len();
+        for mut chapter in more.chapters {
+            if let Some(title) = seen.get(&chapter.external_chapter_id) {
+                if title != &chapter.title {
+                    return Err("分页中同一章节的标题不一致".into());
+                }
+                continue;
+            }
+            seen.insert(chapter.external_chapter_id.clone(), chapter.title.clone());
+            chapter.ordinal = detail.chapters.len();
+            detail.chapters.push(chapter);
+        }
+        if detail.chapters.len() == start {
+            return Err("来源目录分页重复".into());
+        }
+        previous = page;
+        next = adapter.next_directory_page(&body);
+    }
+    if detail
+        .latest_external_chapter_id
+        .as_ref()
+        .is_some_and(|id| !seen.contains_key(id))
+    {
+        return Err("来源目录缺少最新章节".into());
+    }
+    Ok(detail)
+}
+
 pub trait SourceAdapter: Send + Sync {
     fn source_key(&self) -> &'static str;
     fn display_name(&self) -> &'static str;

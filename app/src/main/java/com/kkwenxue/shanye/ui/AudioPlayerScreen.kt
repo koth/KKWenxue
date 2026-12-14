@@ -53,12 +53,13 @@ private val PlayerAccent = WorkbenchAccent
 private val PlayerPanel = WorkbenchPanel
 private data class LocalVoiceOption(val id: String, val name: String)
 private val LocalVoiceOptions = listOf(
+    LocalVoiceOption(SynthesisPayload.SHUOSHUREN3_VOICE_ID, "说书人3"),
     LocalVoiceOption(LocalTtsRuntime.DEFAULT_VOICE_ID, "新派说书人"),
     LocalVoiceOption("clone-linchuan-zonos3-v1", "林川"),
     LocalVoiceOption("clone-shuoshuxiansheng-zonos3-v2", "说书先生"),
-    LocalVoiceOption("clone-nianqingshuoshuren-zonos3-v2", "青年说书人"),
+    LocalVoiceOption(SynthesisPayload.QINGNIAN_VOICE_ID, "青年说书人"),
     LocalVoiceOption("clone-chenwenqingnian-zonos3-v1", "沉稳青年"),
-    LocalVoiceOption("clone-liluoshuoshuren-zonos3-v1", "利落说书人"),
+    LocalVoiceOption(SynthesisPayload.LILUO_VOICE_ID, "利落说书人"),
     LocalVoiceOption("clone-upload-74aafeb754c30a3bdb9a0f0c", "干练说书人")
 )
 
@@ -196,14 +197,7 @@ internal fun AudioPlayerScreen(
             localVoicePreferences.getString(
                 "selected_voice_id",
                 LocalTtsRuntime.DEFAULT_VOICE_ID
-            )?.let { id ->
-                if (id == "clone-shuoshuren-zonos3-v1" ||
-                    id == "clone-shuoshuxiansheng-zonos3-v1" ||
-                    id == "clone-nianqingshuoshuren-zonos3-v1" ||
-                    id == "clone-nianqingshuoshuren2-zonos3-v1") {
-                    "clone-shuoshuxiansheng-zonos3-v2"
-                } else id
-            }?.takeIf { id -> LocalVoiceOptions.any { it.id == id } }
+            )?.let(SynthesisPayload::currentVoiceId)?.takeIf { id -> LocalVoiceOptions.any { it.id == id } }
                 ?: LocalTtsRuntime.DEFAULT_VOICE_ID
         )
     }
