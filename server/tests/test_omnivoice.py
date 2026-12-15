@@ -18,7 +18,7 @@ from server.omnivoice_service import generate_clips
 from server.omnivoice_narration import (
     DEFAULT_JOIN_PAUSE_MS, GENERATION_MAX_CHARS, JOIN_PAUSE_MS,
     BOUNDED_PAUSES_SPEECH_PLAN, CLAUSE48_SPEECH_PLAN, COMMA200_SPEECH_PLAN, LEGACY_SPEECH_PLAN, OMNIVOICE_SPEECH_PLAN, SOFT64_SPEECH_PLAN,
-    join_clips, join_pause_ms, narration_fragments,
+    SENTENCE_SPEECH_PLAN, join_clips, join_pause_ms, narration_fragments,
 )
 from server.presets import capabilities, snapshot
 from server.tests.fixtures import install_test_voice
@@ -321,6 +321,29 @@ class OmniVoiceEngineTests(unittest.TestCase):
         self.generate([row])
         self.assertEqual([row["spoken_text"]], self.requests()[0]["texts"])
         self.assertEqual([], self.engine.last_execution[row["id"]]["joins"])
+
+    def test_dialogue_transition_is_explicit_even_when_the_catalogue_ends_mid_quote(self):
+        first = "他开口问小姑娘：“小妹妹，你是谁？"
+        passage = first + "我怎么在这里？这里是长乐帮吗？”"
+        self.generate([self.row(first)])
+        self.assertEqual([first + "”"], self.requests()[0]["texts"])
+        self.assertEqual([], self.engine.last_execution["sentence"]["joins"])
+        self.assertEqual([first + "”", "我怎么在这里？", "这里是长乐帮吗？"],
+                         narration_fragments(passage))
+        self.assertEqual(["他开口问小姑娘：小妹妹，你是谁？"],
+                         narration_fragments(first, SENTENCE_SPEECH_PLAN))
+        clips = [np.ones(2400, dtype=np.float32)] * 3
+        _, joins = join_clips(narration_fragments(passage), clips)
+        self.assertEqual([("？", 500)] * 2, [(j["reason"], j["target_ms"]) for j in joins])
+
+    def test_dialogue_cues_are_limited_to_direct_speech_in_the_same_take(self):
+        for text in ('她问：「你读过《山海经》吗？！」', '她问： "你读过山海经吗？"'):
+            self.assertEqual(["她问：“你读过山海经吗？”"], narration_fragments(text))
+        for text in ("他问：风停了吗？", "时间是12:30。", "他写道：“好”，接着放下笔。", "“走吧！”"):
+            self.assertEqual([normalize_tts_text(text)], narration_fragments(text))
+        lead = "他走到门前问道："
+        speech = "雨点落在石桥" * 8 + "吗？"
+        self.assertEqual([lead, speech], narration_fragments(lead + "“" + speech + "”"))
 
     def test_long_sentence_keeps_enumerations_and_short_tail_in_context(self):
         names = "大晋征讨大都督青、徐、兖、豫、扬诸军事，"

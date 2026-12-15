@@ -13,8 +13,11 @@ CLAUSE48_SPEECH_PLAN = "omnivoice-clause48-v2"
 SOFT64_SPEECH_PLAN = "omnivoice-clause48-soft64-v3"
 COMMA200_SPEECH_PLAN = "omnivoice-comma200-v4"
 BOUNDED_PAUSES_SPEECH_PLAN = "omnivoice-bounded-pauses-v5"
-OMNIVOICE_SPEECH_PLAN = "omnivoice-sentence-phrasing-v6"
-COMMA_PLANS = (COMMA200_SPEECH_PLAN, BOUNDED_PAUSES_SPEECH_PLAN, OMNIVOICE_SPEECH_PLAN)
+SENTENCE_SPEECH_PLAN = "omnivoice-sentence-phrasing-v6"
+OMNIVOICE_SPEECH_PLAN = "omnivoice-dialogue-phrasing-v7"
+SENTENCE_PLANS = (SENTENCE_SPEECH_PLAN, OMNIVOICE_SPEECH_PLAN)
+BOUNDED_JOIN_PLANS = (BOUNDED_PAUSES_SPEECH_PLAN, *SENTENCE_PLANS)
+COMMA_PLANS = (COMMA200_SPEECH_PLAN, *BOUNDED_JOIN_PLANS)
 SUPPORTED_PLANS = (LEGACY_SPEECH_PLAN, CLAUSE48_SPEECH_PLAN, SOFT64_SPEECH_PLAN, *COMMA_PLANS)
 GENERATION_MAX_CHARS = 48
 _GROUPED_NUMBER = re.compile(r"(?<!\d)\d{1,3}(?:[，,]\d{3})+(?!\d)")
@@ -48,8 +51,20 @@ def _sentence_takes(clauses):
     return _sentence_takes(clauses[:boundary]) + _sentence_takes(clauses[boundary:])
 
 
+def _dialogue_take(text):
+    # Only mark the transition when narrator and dialogue share a take.
+    # A catalogue sentence can end before the original closing quote.
+    lead, opener, speech = text.partition("“")
+    if not opener:
+        return text
+    speech = speech.replace("“", "")
+    if not has_spoken_content(lead) or not has_spoken_content(speech):
+        return lead + speech
+    return f"{lead.rstrip()}“{speech.lstrip()}”"
+
+
 def narration_fragments(text, speech_plan=OMNIVOICE_SPEECH_PLAN):
-    text = normalize_tts_text(text)
+    text = normalize_tts_text(text, keep_dialogue_openers=speech_plan == OMNIVOICE_SPEECH_PLAN)
     if not has_spoken_content(text):
         return []
     if speech_plan == LEGACY_SPEECH_PLAN:
@@ -61,7 +76,7 @@ def narration_fragments(text, speech_plan=OMNIVOICE_SPEECH_PLAN):
     explicit_commas = speech_plan in COMMA_PLANS
     if explicit_commas:
         text = _GROUPED_NUMBER.sub(lambda match: match[0].replace("，", ","), text)
-    if speech_plan == OMNIVOICE_SPEECH_PLAN:
+    if speech_plan in SENTENCE_PLANS:
         groups = []
         sentence = []
         for clause in pause_fragments(text):
@@ -69,6 +84,8 @@ def narration_fragments(text, speech_plan=OMNIVOICE_SPEECH_PLAN):
             if clause["reason"] in ("sentence", None):
                 groups.extend(_sentence_takes(sentence))
                 sentence = []
+        if speech_plan == OMNIVOICE_SPEECH_PLAN:
+            return [_dialogue_take(take) for take in groups]
         return groups
     soft_limit = GENERATION_MAX_CHARS if speech_plan == CLAUSE48_SPEECH_PLAN else 64
     long_take = len(text) > soft_limit
@@ -97,11 +114,15 @@ def narration_fragments(text, speech_plan=OMNIVOICE_SPEECH_PLAN):
     return groups
 
 
-def join_pause_ms(text, speech_plan=OMNIVOICE_SPEECH_PLAN):
+def _join_mark(text):
     tail = text.rstrip()
     while tail and tail[-1] in CLOSERS:
         tail = tail[:-1]
-    mark = tail[-1:]
+    return tail[-1:]
+
+
+def join_pause_ms(text, speech_plan=OMNIVOICE_SPEECH_PLAN):
+    mark = _join_mark(text)
     if mark == "，" and speech_plan in COMMA_PLANS:
         return 200
     for group, pause in JOIN_PAUSE_MS.items():
@@ -194,16 +215,16 @@ def _shorten_quiet_intervals(text, samples, rate):
 
 
 def join_clips(fragments, clips, speech_plan=OMNIVOICE_SPEECH_PLAN, rate=24000):
-    if speech_plan == OMNIVOICE_SPEECH_PLAN:
+    if speech_plan in SENTENCE_PLANS:
         clips = [_shorten_quiet_intervals(text, clips[i], rate) for i, text in enumerate(fragments)]
     arrays = [clips[0]]
     joins = []
     for position, previous in enumerate(fragments[:-1]):
         left, right = arrays[-1], clips[position + 1]
-        reason = previous.rstrip()[-1:] or "space"
+        reason = _join_mark(previous) or "space"
         target = join_pause_ms(previous, speech_plan)
         removed = 0
-        if speech_plan in (BOUNDED_PAUSES_SPEECH_PLAN, OMNIVOICE_SPEECH_PLAN):
+        if speech_plan in BOUNDED_JOIN_PLANS:
             tail = _quiet_edge(left[::-1], rate)
             head = _quiet_edge(right, rate)
             existing = tail + head
@@ -224,7 +245,7 @@ def join_clips(fragments, clips, speech_plan=OMNIVOICE_SPEECH_PLAN, rate=24000):
         arrays.append(right)
         join = dict(after_part=position, reason=reason, target_ms=target,
                     existing_ms=round(existing * 1000 / rate), inserted_ms=round(insert * 1000 / rate))
-        if speech_plan in (BOUNDED_PAUSES_SPEECH_PLAN, OMNIVOICE_SPEECH_PLAN):
+        if speech_plan in BOUNDED_JOIN_PLANS:
             join["trimmed_ms"] = round(removed * 1000 / rate)
         joins.append(join)
     return np.concatenate(arrays), joins

@@ -73,6 +73,21 @@ class LocalPreviewSegmentTests(unittest.TestCase):
         included = [cue["original_text"].strip() for cue in manifest["cues"] if cue["kind"] == "body"]
         self.assertEqual("章节名。" + "".join(included), manifest["text"])
 
+    def test_omnivoice_preview_keeps_dialogue_marks_until_model_planning(self):
+        from server.omnivoice_narration import narration_fragments
+
+        text = "他开口问小姑娘：“小妹妹，你是谁？我怎么在这里？这里是长乐帮吗？”"
+        chapter = self.library._chapter(dict(id="chapter", title="章节名", chapter_index=0,
+                                             chapter_number=1, book_id="book", body=text), "书")
+        self.voices.entry.return_value["omnivoice_ready"] = True
+        with patch.object(self.library, "payload", return_value=[chapter]), \
+             patch.object(LocalSynthesisEngine, "omnivoice_ready", new_callable=PropertyMock, return_value=True), \
+             patch("local.local_synthesis.threading.Thread.start"):
+            job = self.engine.submit_preview({**self.payload, "local_engine": OMNIVOICE_ENGINE},
+                                             "dialogue", self.library, self.voices)
+        self.assertEqual(["章节名。", "他开口问小姑娘：“小妹妹，你是谁？”", "我怎么在这里？", "这里是长乐帮吗？"],
+                         narration_fragments(self.engine.jobs[job]["_text"]))
+
     def test_minute_passages_cover_the_chapter_and_match_the_submitted_audio(self):
         options = self.engine.preview_choices({**self.payload, "chapter_id": "chapter"}, self.library, self.voices)["items"]
         self.assertGreater(len(options), 2)

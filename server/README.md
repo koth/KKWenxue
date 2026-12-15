@@ -8,6 +8,8 @@
 
 Orin NX 16 GB 部署在 GPU worker 的 systemd `[Service]` 段设置 `Environment=TORCH_BLAS_PREFER_CUBLASLT=1`。OmniVoice 保留参考音频编码的 cuDNN 设置，在生成变长分句时跳过逐个长度的卷积算法试选。
 
+OmniVoice 新任务与离线试听使用 `omnivoice-dialogue-phrasing-v7`。旁白和对白同段合成时，保留冒号后的对白引号，提示模型在说话人切换处停顿。多句对白在第一句末补齐模型输入的引号，不更改原文或 UTF-16 定位。旧版 v6 任务沿用原规则，已有音频需要重新生成。
+
 GPU 主机可先运行 `bash server/setup_omnivoice.sh` 创建独立环境并离线准备模型；Jetson/CUDA 的 `torch`、`torchaudio` 需先按当前 JetPack/CUDA 版本安装，再安装 `server/requirements-omnivoice.txt`。切换 `service.env` 后重启 `shanye-tts-gpu.service`；引擎或 inference revision 升级时还必须同时重启 `shanye-tts-api.service` 和 `shanye-tts-relay-worker.service`，避免中转进程继续创建旧 revision 快照。API 的 `/api/v1/voices` 和健康状态会显示当前引擎；未切换时现有 ZONOS3 任务和默认行为不变。
 
 新任务默认保留模型原始动态（`export.normalize_loudness=false`）。显式开启 `true` 后，拼接与倍速处理后才会由 CPU 使用 FFmpeg 两遍响度处理，目标为单声道 -18 LUFS、PCM 真峰值 -2 dBTP，并检查 AAC 成品不超过 -1 dBTP。manifest 记录处理版本、输入/输出实测值；不足 400ms 的极短内容使用有界峰值增益。该设置只改变导出缓存键，复用原始 FLAC，不修改参考音频、克隆提示或文本时间索引。既有任务保持原配置，新任务默认不再做响度规整。

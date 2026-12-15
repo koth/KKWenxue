@@ -872,7 +872,10 @@ class LocalSynthesisEngine:
             number, group = selected or (None, None)
             body = group.items if group else []
             title = self._preview_title(chapter) if number in (None, 1) else ""
-        spoken_body = normalize_tts_text("".join(item["spoken_text"].strip() for item in body))
+        spoken_body = "".join(item["spoken_text"].strip() for item in body)
+        # OmniVoice needs the original dialogue marks when planning each take.
+        if engine != OMNIVOICE_ENGINE:
+            spoken_body = normalize_tts_text(spoken_body)
         text = "。".join(piece for piece in (title, spoken_body) if piece)
         if not text:
             raise ValueError("章节没有可朗读的正文")

@@ -10,6 +10,9 @@ _WRAPPERS = re.compile(
     rf"|(?<!{_WORD})['’＇]|['’＇](?!{_WORD}))+"
 )
 _WORD_CHAR = re.compile(_WORD)
+# Don't extend an inline quotation over narration that follows it. Direct
+# speech may continue past a sentence boundary or the end of a catalogue row.
+_DIALOGUE = re.compile(r'''[“「『‘"＂][^”」』’"＂。！？!?]*(?:[。！？!?]|[”」』’"＂]\s*$|$)''')
 
 # Preserve question/exclamation intonation over other marks in a cluster.
 _PAUSE_PRIORITY = ("？?﹖", "！!﹗", "。｡", "；;﹔", "：:﹕")
@@ -44,7 +47,15 @@ def _compact_pause(match: re.Match[str]) -> str:
     return "，"
 
 
-def normalize_tts_text(text: str) -> str:
+def _dialogue_wrapper(match: re.Match[str]) -> str:
+    text, start = match.string, match.start()
+    if (_DIALOGUE.match(text, start)
+            and text[:start].rstrip().endswith(("：", ":", "﹕"))):
+        return "“"
+    return _remove_wrapper(match)
+
+
+def normalize_tts_text(text: str, *, keep_dialogue_openers: bool = False) -> str:
     """Remove decorative wrappers and compact stacked pauses without dropping words."""
-    unwrapped = _WRAPPERS.sub(_remove_wrapper, text)
+    unwrapped = _WRAPPERS.sub(_dialogue_wrapper if keep_dialogue_openers else _remove_wrapper, text)
     return _PAUSE_RUN.sub(_compact_pause, " ".join(unwrapped.split()))
