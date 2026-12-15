@@ -1,27 +1,63 @@
 package com.kkwenxue.shanye
 
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.kkwenxue.shanye.data.SynthesisPayload
+import com.kkwenxue.shanye.tts.LocalTtsModelPack
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.security.MessageDigest
 
 @RunWith(AndroidJUnit4::class)
 class BundledVoiceInstrumentedTest {
+    @Test
+    fun upgradingSameAssetPathReplacesTheOldSpeakerId() {
+        val base = InstrumentationRegistry.getInstrumentation().targetContext
+        val temp = kotlin.io.path.createTempDirectory(base.cacheDir.toPath(), "voice-upgrade").toFile()
+        val context = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getNoBackupFilesDir(): File = temp
+        }
+        try {
+            val root = File(temp, "local-tts")
+            val path = "voices/QingNianShuoShuRen.codes.npy"
+            val asset = File(root, "test/$path")
+            asset.parentFile!!.mkdirs()
+            asset.writeBytes(byteArrayOf(1))
+            File(root, "current.json").writeText("""
+                {"manifest":{"pack_revision":"test","engine_revision":"test","minimum_free_bytes":0,
+                "files":[{"name":"voice:clone-nianqingshuoshuren-zonos3-v3","path":"$path","bytes":1,"sha256":"old"}],
+                "voices":[{"id":"clone-nianqingshuoshuren-zonos3-v3","speaker":"clone:nianqingshuoshuren-zonos3-v3",
+                    "name":"青年说书人","codes":"$path","sha256":"old"}]}}
+            """.trimIndent())
+            val refreshed = requireNotNull(LocalTtsModelPack(context).refreshEmbeddedVoices())
+            val voice = refreshed.voices.single { it.name == "青年说书人" }
+            assertEquals(SynthesisPayload.QINGNIAN_VOICE_ID, voice.id)
+            assertEquals("clone:nianqingshuoshuren-zonos3-v4", voice.speaker)
+            assertEquals("voice:${voice.id}", refreshed.files.single { it.path == path }.name)
+            assertEquals("0beab8b409bb04a9a52f7c28b904dcf1d1f36c68d2ee111de28bc5e5b4887fe2", voice.sha256)
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
     @Test
     fun qingnianUsesNewReferenceAndCodes() {
         val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
         val voices = JSONObject(assets.open("voices/voices.json").bufferedReader().use { it.readText() })
             .getJSONArray("voices")
         val voice = (0 until voices.length()).map { voices.getJSONObject(it) }.single { it.getString("name") == "青年说书人" }
-        assertEquals("clone:nianqingshuoshuren-zonos3-v3", voice.getString("speaker"))
+        assertEquals("clone:nianqingshuoshuren-zonos3-v4", voice.getString("speaker"))
         val reference = assets.open("voices/青年说书人.txt").bufferedReader().use { it.readText().trim() }
         assertEquals(reference, voice.getString("reference_text"))
         val bytes = assets.open(voice.getString("codes_path")).use { it.readBytes() }
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-        assertEquals("cac150cf93d8918f1897fb3b4ae5ddb5ef6731fec5693e79e5ee255096fadfce", sha)
+        assertEquals("0beab8b409bb04a9a52f7c28b904dcf1d1f36c68d2ee111de28bc5e5b4887fe2", sha)
     }
 
     @Test

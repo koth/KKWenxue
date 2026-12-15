@@ -150,7 +150,7 @@ class LocalTtsModelPack(context: Context) {
             val existing = voices.firstOrNull { it.codes.substringAfterLast('/') == asset }
             val voice = existing ?: inferredVoice(asset)
             val target = File(destination, "voices/$asset").apply { parentFile?.mkdirs() }
-            copyAsset("voices/$asset", target)
+            copyAsset("voices/$asset", target, overwrite = true)
             val publishedVoice = voice.copy(codes = "voices/$asset", sha256 = sha256(target))
             if (existing == null) voices += publishedVoice else voices[voices.indexOf(existing)] = publishedVoice
             files += LocalTtsFile("voice:${publishedVoice.id}", publishedVoice.codes, target.length(), publishedVoice.sha256)
@@ -176,6 +176,8 @@ class LocalTtsModelPack(context: Context) {
     private fun ensureEmbeddedVoices(manifest: LocalTtsManifest): LocalTtsManifest {
         val assets = embeddedVoiceAssets()
         if (assets.isEmpty()) return manifest
+        // A new preset version may reuse the same asset path after an APK upgrade.
+        val bundledVoices = readEmbeddedVoices().associateBy { it.codes }
 
         val destination = rootFor(manifest)
         val voices = manifest.voices.toMutableList()
@@ -202,7 +204,7 @@ class LocalTtsModelPack(context: Context) {
             }
 
             val existingVoice = voices.firstOrNull { it.codes.substringAfterLast('/') == asset }
-            val voice = (existingVoice ?: inferredVoice(asset)).copy(
+            val voice = (bundledVoices[assetPath] ?: existingVoice ?: inferredVoice(asset)).copy(
                 codes = assetPath,
                 sha256 = assetSha
             )
@@ -342,7 +344,7 @@ class LocalTtsModelPack(context: Context) {
             lower == "shuqing" -> "clone:shuqing-zonos3-v1"
             lower == "story" -> "clone:story-zonos3-v1"
             lower == "说书先生" -> "clone:shuoshuxiansheng-zonos3-v2"
-            asset == QINGNIAN_VOICE_ASSET -> "clone:nianqingshuoshuren-zonos3-v3"
+            asset == QINGNIAN_VOICE_ASSET -> "clone:nianqingshuoshuren-zonos3-v4"
             lower == "沉稳青年" -> "clone:chenwenqingnian-zonos3-v1"
             asset == LILUO_VOICE_ASSET -> "clone:liluoshuoshuren-zonos3-v2"
             asset == SHUOSHUREN3_VOICE_ASSET -> "clone:shuoshuren3-zonos3-v1"

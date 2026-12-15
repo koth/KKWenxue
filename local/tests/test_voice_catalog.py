@@ -66,7 +66,7 @@ class VoiceCatalogTests(unittest.TestCase):
             catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root, custom_root=root / "custom")
             voices = [
                 {"preset_id": "clone-xinpaishuoshuren-zonos3-v1", "label": "新派说书人"},
-                {"preset_id": "clone-nianqingshuoshuren-zonos3-v3", "label": "青年说书人"},
+                {"preset_id": "clone-nianqingshuoshuren-zonos3-v4", "label": "青年说书人"},
                 {"preset_id": "clone-liluoshuoshuren-zonos3-v2", "label": "利落说书人"},
             ]
             defaults = {

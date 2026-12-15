@@ -23,7 +23,8 @@ class LocalTtsManifestTests(unittest.TestCase):
             install_test_voice(settings)
             registry = settings.zonos_voice_path / "voices.json"
             published = json.loads(registry.read_text())
-            published["voices"].append(dict(published["voices"][-1], speaker="clone:nianqingshuoshuren-zonos3-v2"))
+            for version in (2, 3):
+                published["voices"].append(dict(published["voices"][-1], speaker=f"clone:nianqingshuoshuren-zonos3-v{version}"))
             registry.write_text(json.dumps(published))
             client = TestClient(create_app(settings), headers={"X-Service-Token": settings.token_file.read_text()})
 
@@ -36,7 +37,7 @@ class LocalTtsManifestTests(unittest.TestCase):
             self.assertIn("zac-keep2.gguf", names)
             self.assertEqual(
                 {"voice:clone-linchuan-zonos3-v1", "voice:clone-xinpaishuoshuren-zonos3-v1",
-                 "voice:clone-liluoshuoshuren-zonos3-v2", "voice:clone-nianqingshuoshuren-zonos3-v3"},
+                 "voice:clone-liluoshuoshuren-zonos3-v2", "voice:clone-nianqingshuoshuren-zonos3-v4"},
                 {name for name in names if name.startswith("voice:")},
             )
             for item in manifest["files"]:

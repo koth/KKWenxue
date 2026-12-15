@@ -109,12 +109,26 @@ class SynthesisRelayInstrumentedTest {
         }
         return bytes.toByteArray()
     }
-    @Test fun selectedPayloadPreservesCanonicalUnicodeTextAndUsesRealChapterNumbers() {
-        assertEquals(listOf(0,1),SynthesisPayload.resolve(book,"10,12"))
-        assertTrue(runCatching {SynthesisPayload.resolve(book,"1")}.isFailure)
+    @Test fun repeatedChapterNumbersUseOnlyTheSelectedDirectoryPosition() {
+        val repeated = book.copy(chapters = List(5) { Chapter("c$it", "第3章 卷${it + 1}", "正文$it") })
+        val indices = SynthesisPayload.resolve(repeated, "3")
+        val request = SynthesisPayload.create(repeated, indices, SynthesisPayload.QINGNIAN_VOICE_ID,
+            "青年说书人", "directory-only", engine = SynthesisPayload.OMNIVOICE_ENGINE)
+            .getJSONObject("payload").getJSONObject("request")
+        assertEquals(1, request.getJSONArray("chapter_ids").length())
+        assertEquals("c2", request.getJSONArray("chapter_ids").getString(0))
+        val chapter = request.getJSONArray("inline_chapters").getJSONObject(0)
+        assertEquals(2, chapter.getInt("chapter_index"))
+        assertEquals(repeated.chapters[2].text, chapter.getString("canonical_text"))
+    }
+
+    @Test fun selectedPayloadUsesPositionsAndPreservesSourceMetadata() {
+        assertEquals(listOf(0,1),SynthesisPayload.resolve(book,"1,2"))
+        val indices = SynthesisPayload.resolve(book, "1")
+        assertEquals(listOf(0), indices)
         assertTrue(runCatching {SynthesisPayload.resolve(book,"10-12")}.isFailure)
         assertTrue(runCatching {SynthesisPayload.resolve(book,"10-99999999999999999")}.isFailure)
-        val raw=SynthesisPayload.create(book,listOf(0),"narrator-uncle-fu-v1","福叔","one",.9f)
+        val raw=SynthesisPayload.create(book,indices,"narrator-uncle-fu-v1","福叔","one",.9f)
         val chapter=raw.getJSONObject("payload").getJSONObject("request").getJSONArray("inline_chapters").getJSONObject(0)
         assertEquals(book.chapters[0].text,chapter.getString("canonical_text"))
         assertEquals(10,chapter.getInt("chapter_number"))
@@ -145,10 +159,12 @@ class SynthesisRelayInstrumentedTest {
     @Test fun enginesUseTheirOwnDefaultAndAcceptExplicitVoiceChoices() {
         val defaults = listOf(
             Triple(SynthesisPayload.DEFAULT_ENGINE, "clone-xinpaishuoshuren-zonos3-v1", "新派说书人"),
-            Triple(SynthesisPayload.OMNIVOICE_ENGINE, "clone-nianqingshuoshuren-zonos3-v3", "青年说书人"),
+            Triple(SynthesisPayload.OMNIVOICE_ENGINE, "clone-nianqingshuoshuren-zonos3-v4", "青年说书人"),
         )
         assertEquals(SynthesisPayload.QINGNIAN_VOICE_ID,
             SynthesisPayload.currentVoiceId("clone-nianqingshuoshuren-zonos3-v2"))
+        assertEquals(SynthesisPayload.QINGNIAN_VOICE_ID,
+            SynthesisPayload.currentVoiceId("clone-nianqingshuoshuren-zonos3-v3"))
         assertEquals(SynthesisPayload.LILUO_VOICE_ID,
             SynthesisPayload.currentVoiceId("clone-liluoshuoshuren-zonos3-v1"))
         for ((engine, expectedId, name) in defaults) {

@@ -2,7 +2,7 @@
 
 本地 React 页面与 Python 启动器只读加载本地阅读器 SQLite；提交选中章节后，经复用的 SSH 隧道发送到 FastAPI，GPU worker 合成，CPU 导出器生成音频。
 
-正式合成支持 ZONOS3-Mini 和 OmniVoice 双引擎，提供林川、说书先生、青年说书人、利落说书人、干练说书人、新派说书人和说书人3预置音色；ZONOS3 默认新派说书人，OmniVoice 默认青年说书人（v3），用户显式选择的其他音色不会因切换引擎被覆盖。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
+正式合成支持 ZONOS3-Mini 和 OmniVoice 双引擎，提供林川、说书先生、青年说书人、利落说书人、干练说书人、新派说书人和说书人3预置音色；ZONOS3 默认新派说书人，OmniVoice 默认青年说书人（v4），用户显式选择的其他音色不会因切换引擎被覆盖。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
 
 服务端也支持离线 OmniVoice。GPU worker 会使用独立的 `.omnivoice-venv` 常驻进程加载 `k2-fsa/OmniVoice`，不访问外网；如果把 `SHANYE_TTS_ENGINE` 设置为 `omnivoice-0.2.1-cuda`，它会成为默认引擎，工作台仍可为单次任务选择另一套已就绪的引擎。通过 `SHANYE_OMNIVOICE_PYTHON`、`SHANYE_OMNIVOICE_MODEL_PATH` 指定本地环境和模型目录；默认分别为 `/home/nvidia/workspace/shanye-tts-service/.omnivoice-venv/bin/python` 与 `/home/nvidia/workspace/omnivoice-model`。`SHANYE_OMNIVOICE_STEPS=16` 为默认步数，设为 32 可换取更高质量；Jetson Orin Nano 8GB 使用 `SHANYE_OMNIVOICE_BATCH_SIZE=1` 避免首次声线编码与合成峰值 OOM，大显存主机才可调为 2；`SHANYE_OMNIVOICE_FLASHINFER=1` 在环境具备 FlashInfer 时启用加速，缺少依赖会自动回退；8GB Jetson 的 `SHANYE_OMNIVOICE_CUDA_GRAPH_BUCKETS=16` 使用单一时长桶，避免按文本长度无限缓存 Graph，超出桶的片段自动回退到非 Graph 路径。参考音频 prompt 在常驻进程内按音色缓存，避免每个分段重复编码；Jetson 默认 `SHANYE_OMNIVOICE_AUDIO_TOKENIZER_DEVICE=cpu`，将声线编码和音频解码移出 CUDA 分配器。启用 FlashInfer 时运行 `SHANYE_OMNIVOICE_FLASHINFER=1 bash server/setup_omnivoice.sh`，会安装 Jetson 兼容版本、固定 revision 的上游接入模块及用户态 CURAND 头文件。
 
@@ -135,7 +135,7 @@ Web 工作台启动时会扫描项目根目录 `sounds/` 下的 MP3、WAV、M4A�
 
 一次性准备林川：使用官方 `zac-encoder-cli`，载入 `zac-encoder.gguf` 和 `ssl-teacher.gguf`，将干净单人录音编码成 `LinChuan.codes.npy`（普通 `[T,10]` 编码）；可额外用 `spk-encoder-cli` 保存 `LinChuan.embedding.npy`。编码完成后只将录音、编码和哈希清单发布到服务端。正式合成走 reference 模式，优先复用同名 `.codes.npy`，无需部署约 5.6GB 的克隆编码模型。它是音色参考编码，不是微调模型。
 
-青年说书人 v3 通过 `server.cli publish-builtin-voice` 发布为 `clone-nianqingshuoshuren-zonos3-v3`。OmniVoice 使用清单中的逐字稿和 `nianqingshuoshuren-zonos3-v3.wav`，ZONOS3 使用同名 `.codes.npy`。旧客户端为新任务提交的 v2 预设会解析到 v3，已生成的任务保留原快照。工作台上传的新录音使用 `upload-<内容身份>.wav` 与同名 `.codes.npy`。清单冻结 speaker、native_name、相对于音频根目录的 audio_path/codes_path 和各自 SHA-256。可选的 `.embedding.npy` 不会额外显示为音色。参考转写留在清单供审计；ZONOS3 的 reference 模式不需要将逐字稿输入生成模型。
+青年说书人 v4 通过 `server.cli publish-builtin-voice` 发布为 `clone-nianqingshuoshuren-zonos3-v4`。OmniVoice 使用清单中的逐字稿和 `nianqingshuoshuren-zonos3-v4.wav`，ZONOS3 使用同名 `.codes.npy`。旧客户端为新任务提交的 v2、v3 预设会解析到 v4，已生成的任务保留原快照。工作台上传的新录音使用 `upload-<内容身份>.wav` 与同名 `.codes.npy`。清单冻结 speaker、native_name、相对于音频根目录的 audio_path/codes_path 和各自 SHA-256。可选的 `.embedding.npy` 不会额外显示为音色。参考转写留在清单供审计；ZONOS3 的 reference 模式不需要将逐字稿输入生成模型。
 
 逐段生成后使用常驻 CPU ASR 粗查明显的大段漏读和增词；小幅差异放行并留记录，严重异常才有限重试，缺段不能发布成完整章节。ASR 容忍同音字，不能替代人名、多音字的人工听评。音色、权重或策略变化须发布新版本，不覆盖既有任务快照。
 

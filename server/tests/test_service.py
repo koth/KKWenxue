@@ -208,7 +208,7 @@ class ServiceTests(unittest.TestCase):
             [
                 'clone:linchuan-zonos3-v1',
                 'clone:shuoshuxiansheng-zonos3-v2',
-                'clone:nianqingshuoshuren-zonos3-v3',
+                'clone:nianqingshuoshuren-zonos3-v4',
                 'clone:liluoshuoshuren-zonos3-v2',
                 'clone:upload-74aafeb754c30a3bdb9a0f0c',
                 'clone:xinpaishuoshuren-zonos3-v1',

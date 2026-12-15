@@ -86,13 +86,14 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
         }
         return
     }
-    val startingIndex = (if (selectedBook.id == book?.id) initialChapterIndex else 0)?.coerceIn(selectedBook.chapters.indices) ?: 0
-    var expression by rememberSaveable(selectedBookId) { mutableStateOf(
-        SynthesisPayload.chapterNumber(selectedBook.chapters[startingIndex], startingIndex).toString()
+    val chapterCount = selectedBook.chapters.size
+    val startingIndex = if (activeBookId == book?.id) initialChapterIndex ?: 0 else 0
+    var expression by rememberSaveable(activeBookId, startingIndex) { mutableStateOf(
+        if (chapterCount > 0) (startingIndex.coerceIn(selectedBook.chapters.indices) + 1).toString() else ""
     ) }
-    var matchedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
-    var selectedIndices by remember(selectedBookId) { mutableStateOf<List<Int>>(emptyList()) }
-    var parsedExpression by remember(selectedBookId) { mutableStateOf("") }
+    var matchedIndices by remember(activeBookId, selectedBook.activeRevision, chapterCount) { mutableStateOf<List<Int>>(emptyList()) }
+    var selectedIndices by remember(activeBookId, selectedBook.activeRevision, chapterCount) { mutableStateOf<List<Int>>(emptyList()) }
+    var parsedExpression by remember(activeBookId, selectedBook.activeRevision, chapterCount) { mutableStateOf("") }
     var selectedVoiceId by rememberSaveable { mutableStateOf<String?>(null) }
     var engineId by rememberSaveable { mutableStateOf(SynthesisPayload.DEFAULT_ENGINE) }
     val voiceId = selectedVoiceId ?: SynthesisPayload.defaultVoice(engineId)
@@ -217,7 +218,7 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                     }
                     item {
                         OutlinedTextField(expression, { expression=it }, Modifier.fillMaxWidth(), enabled=!busy,
-                            label={Text("章号 / 范围")}, placeholder={Text("984,986-988")}, singleLine=true,
+                            label={Text("目录序号 / 范围")}, placeholder={Text("例如 1,3-5")}, singleLine=true,
                             shape=RoundedCornerShape(12.dp), keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Ascii),
                             colors=OutlinedTextFieldDefaults.colors(
                                 focusedTextColor=WorkbenchWhite, unfocusedTextColor=WorkbenchWhite,
@@ -228,11 +229,11 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                 cursorColor=WorkbenchAccent
                             ))
                         Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically) {
-                            Text("每批最多 100 章", Modifier.weight(1f), color=WorkbenchMuted, fontSize=11.sp)
-                            TextButton(enabled=!busy, onClick={
-                                runCatching { SynthesisPayload.resolveCandidates(selectedBook, expression) }.onSuccess {
+                            Text(if (chapterCount > 0) "从 1 开始，共 ${chapterCount} 章 · 每批最多 100 章" else "本书暂无章节", Modifier.weight(1f), color=WorkbenchMuted, fontSize=11.sp)
+                            TextButton(enabled=!busy && chapterCount > 0, onClick={
+                                runCatching { SynthesisPayload.resolve(selectedBook, expression) }.onSuccess {
                                     matchedIndices=it; selectedIndices=it; parsedExpression=expression
-                                }.onFailure { error -> scope.launch { snackbar.showSnackbar(error.message ?: "章号无效") } }
+                                }.onFailure { error -> scope.launch { snackbar.showSnackbar(error.message ?: "目录序号无效") } }
                             }) { Text("解析章节", color=WorkbenchAccent) }
                         }
                     }
@@ -260,7 +261,8 @@ fun SynthesisScreen(book: Book?, initialChapterIndex: Int?, audioLibrary: AudioL
                                     enabled=!busy,
                                     colors=CheckboxDefaults.colors(checkedColor=WorkbenchAccent, uncheckedColor=WorkbenchMuted)
                                 )
-                                Text(selectedBook.chapters[index].title, Modifier.padding(start=4.dp).weight(1f), fontSize=13.sp, color=if (checked) WorkbenchWhite else WorkbenchMuted)
+                                Text("${index + 1}", Modifier.padding(end=10.dp), color=if (checked) WorkbenchAccent else WorkbenchMuted, fontSize=13.sp)
+                                Text(selectedBook.chapters[index].title, Modifier.weight(1f), fontSize=13.sp, color=if (checked) WorkbenchWhite else WorkbenchMuted)
                                 Text("${selectedBook.chapters[index].text.length} 字", fontSize=10.sp, color=WorkbenchMuted)
                             }
                         }
