@@ -82,14 +82,14 @@ class BundledVoiceInstrumentedTest {
         ).getJSONArray("voices")
         val voice = (0 until registry.length()).map { registry.getJSONObject(it) }
             .single { it.getString("name") == "新派说书人" }
-        assertEquals("clone:xinpaishuoshuren-zonos3-v1", voice.getString("speaker"))
+        assertEquals("clone:xinpaishuoshuren-zonos3-v2", voice.getString("speaker"))
         val asset = voice.getString("codes_path")
         assertEquals("voices/XinPaiShuoShuRen.codes.npy", asset)
         val bytes = context.assets.open(asset).use { it.readBytes() }
-        assertEquals(7848, bytes.size)
+        assertEquals(10528, bytes.size)
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
             .joinToString("") { "%02x".format(it) }
-        assertEquals("a2982c136360e0486c43464e40ca0affad407b898dbed4e669e566b3b8415649", sha)
+        assertEquals("638a3c56c0fa279a3be95d42ada76eb0394e92c0a587bd3fa4f848a927a2c0e6", sha)
     }
     @Test
     fun ganlianVoiceRegistryAndAsciiAssetAreReadableOnAndroid() {

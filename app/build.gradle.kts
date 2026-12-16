@@ -29,8 +29,8 @@ android {
         applicationId = "com.kkwenxue.shanye"
         minSdk = 26
         targetSdk = 35
-        versionCode = 72
-        versionName = "0.9.52"
+        versionCode = 73
+        versionName = "0.9.53"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
     }

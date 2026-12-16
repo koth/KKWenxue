@@ -2,7 +2,7 @@
 
 本地 React 页面与 Python 启动器只读加载本地阅读器 SQLite；提交选中章节后，经复用的 SSH 隧道发送到 FastAPI，GPU worker 合成，CPU 导出器生成音频。
 
-正式合成支持 ZONOS3-Mini 和 OmniVoice 双引擎，提供林川、说书先生、青年说书人、利落说书人、干练说书人、新派说书人和说书人3预置音色；ZONOS3 默认新派说书人，OmniVoice 默认青年说书人（v4），用户显式选择的其他音色不会因切换引擎被覆盖。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
+正式合成支持 ZONOS3-Mini 和 OmniVoice 双引擎，提供林川、说书先生、青年说书人、利落说书人、干练说书人、新派说书人和说书人3预置音色；两个引擎均默认使用新派说书人（v2），用户显式选择的其他音色不会因切换引擎被覆盖。工作台提交试听或章节合成时可在“本次合成引擎”中选择 ZONOS3-Mini 或 OmniVoice；未选择时沿用服务端默认引擎。成品默认 1.0 倍速、180ms 句间停顿。Web 与 App 均可选择已发布的音色。修改成品速度或停顿复用同一配置下的有效 FLAC，播放器倍速只影响播放。
 
 服务端也支持离线 OmniVoice。GPU worker 会使用独立的 `.omnivoice-venv` 常驻进程加载 `k2-fsa/OmniVoice`，不访问外网；如果把 `SHANYE_TTS_ENGINE` 设置为 `omnivoice-0.2.1-cuda`，它会成为默认引擎，工作台仍可为单次任务选择另一套已就绪的引擎。通过 `SHANYE_OMNIVOICE_PYTHON`、`SHANYE_OMNIVOICE_MODEL_PATH` 指定本地环境和模型目录；默认分别为 `/home/nvidia/workspace/shanye-tts-service/.omnivoice-venv/bin/python` 与 `/home/nvidia/workspace/omnivoice-model`。`SHANYE_OMNIVOICE_STEPS=16` 为默认步数，设为 32 可换取更高质量；Jetson Orin Nano 8GB 使用 `SHANYE_OMNIVOICE_BATCH_SIZE=1` 避免首次声线编码与合成峰值 OOM，大显存主机才可调为 2；`SHANYE_OMNIVOICE_FLASHINFER=1` 在环境具备 FlashInfer 时启用加速，缺少依赖会自动回退；8GB Jetson 的 `SHANYE_OMNIVOICE_CUDA_GRAPH_BUCKETS=16` 使用单一时长桶，避免按文本长度无限缓存 Graph，超出桶的片段自动回退到非 Graph 路径。参考音频 prompt 在常驻进程内按音色缓存，避免每个分段重复编码；Jetson 默认 `SHANYE_OMNIVOICE_AUDIO_TOKENIZER_DEVICE=cpu`，将声线编码和音频解码移出 CUDA 分配器。启用 FlashInfer 时运行 `SHANYE_OMNIVOICE_FLASHINFER=1 bash server/setup_omnivoice.sh`，会安装 Jetson 兼容版本、固定 revision 的上游接入模块及用户态 CURAND 头文件。
 
@@ -82,7 +82,7 @@ cd /home/nvidia/workspace/shanye-tts-service/app
 ../.api-venv/bin/python -m server.cli check-storage
 ```
 
-初始化创建服务库和权限为 0600 的服务凭据，安装内置预设。OmniVoice 默认使用青年说书人，ZONOS3 默认使用新派说书人。新服务器还需发布预编码音色文件和 voices.json；没有缓存时不能提交任务。书籍和任务须显式导入。元数据放本机 Linux 文件系统，模型和大文件放 `/home/nvidia/workspace`。`check-storage` 实测临时文件 flush 和同目录替换，不能代替硬件断电保证。
+初始化创建服务库和权限为 0600 的服务凭据，安装内置预设。OmniVoice 和 ZONOS3 均默认使用新派说书人（`clone-xinpaishuoshuren-zonos3-v2`）。新请求中的新派说书人 v1 自动映射到 v2，已有任务和音频保留原版本。新服务器还需发布预编码音色文件和 voices.json；没有缓存时不能提交任务。书籍和任务须显式导入。元数据放本机 Linux 文件系统，模型和大文件放 `/home/nvidia/workspace`。`check-storage` 实测临时文件 flush 和同目录替换，不能代替硬件断电保证。
 
 复制 `server/deploy/shanye-tts-*.service` 到 `~/.config/systemd/user/`，核对路径后：
 

@@ -29,7 +29,7 @@ from .local_synthesis import (
 from .minimax_voice_design import DEFAULT_ENDPOINT, MiniMaxError, MiniMaxVoiceDesign
 from .server_library import ServerLibrary
 from .voice_clone import LocalVoiceEncoder
-from server.voices import DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID, QINGNIAN_VOICE_NAME
+from server.voices import DEFAULT_PRESET_ID, DEFAULT_VOICE_NAME, QINGNIAN_PRESET_ID, QINGNIAN_VOICE_NAME
 from tts.common import digest, exclusive_file_lock, has_spoken_content
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -277,6 +277,20 @@ class LocalVoiceCatalog:
             if str(item.get(name_key, "")).strip() not in names
         ]
 
+    def _reference_defaults(self):
+        references = {entry["name"]: entry for entry in self.entries.values()
+                      if entry["builtin"] and entry["omnivoice_ready"]}
+        youth = references.get(QINGNIAN_VOICE_NAME)
+        omni = references.get(DEFAULT_VOICE_NAME) or youth
+        defaults = {}
+        if omni:
+            defaults[OMNIVOICE_ENGINE] = omni["id"]
+        if youth:
+            defaults[VOXTREAM_ENGINE] = youth["id"]
+            if youth["transcript_available"]:
+                defaults[FISH_S1_ENGINE] = youth["id"]
+        return defaults
+
     def voices(self, remote_library):
         self.refresh()
         remote = self._remote(remote_library, "/api/v1/voices")
@@ -286,25 +300,20 @@ class LocalVoiceCatalog:
         local = [self._voice(entry) for entry in local_entries]
         default = remote.get("default_preset_id")
         defaults = dict(remote.get("default_preset_ids") or {})
-        preferred_ids = {default, *defaults.values()}
+        # Keep the published 青年说书人 selectable without re-uploading it.
+        preferred_ids = {default, *defaults.values(), QINGNIAN_PRESET_ID}
         published_defaults = [voice for voice in remote.get("voices", []) if voice["preset_id"] in preferred_ids]
         local = self._merge(published_defaults, local, "label")
         voices = self._merge(local, remote.get("voices", []), "label")
         if not default:
             default = next(
-                (voice["preset_id"] for name in ("新派说书人", "说书先生")
+                (voice["preset_id"] for name in (DEFAULT_VOICE_NAME, "说书先生")
                  for voice in local if voice["label"] == name),
                 local[0]["preset_id"] if local else "",
             )
         if not remote_library.transport.online:
             defaults[LOCAL_ENGINE] = default
-            omni = next((entry for entry in local_entries if entry.get("builtin")
-                         and entry.get("omnivoice_ready") and entry["name"] == QINGNIAN_VOICE_NAME), None)
-            if omni:
-                defaults[OMNIVOICE_ENGINE] = omni["id"]
-                defaults[VOXTREAM_ENGINE] = omni["id"]
-            if omni and omni["transcript_available"]:
-                defaults[FISH_S1_ENGINE] = omni["id"]
+            defaults.update(self._reference_defaults())
         return {
             **remote,
             "default_preset_ids": defaults,
@@ -325,7 +334,7 @@ class LocalVoiceCatalog:
             local_entries.extend(self._libra_entries().values())
         local = [self._preset(entry) for entry in local_entries]
         published = remote.get("items", [])
-        preferred = [item for item in published if item["id"] in {DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID}]
+        preferred = [item for item in published if item["id"] in {DEFAULT_PRESET_ID, QINGNIAN_PRESET_ID}]
         local = self._merge(preferred, local, "name")
         return {"items": self._merge(local, published, "name")}
 
@@ -342,9 +351,11 @@ class LocalVoiceCatalog:
                 return identifier
         return None
 
-    def entry(self, identifier):
+    def entry(self, identifier, *, engine=None):
         """Return a local voice entry for offline synthesis without publishing it."""
         self.refresh()
+        if not identifier and engine in ("omnivoice", OMNIVOICE_ENGINE):
+            identifier = self._reference_defaults().get(OMNIVOICE_ENGINE)
         key = self._key(identifier)
         return self.entries.get(key) or self._libra_entries().get(identifier)
 

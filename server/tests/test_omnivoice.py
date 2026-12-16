@@ -104,8 +104,8 @@ class OmniVoiceConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             zonos = self.settings_for(Path(root), ENGINE)
             capabilities_zonos = capabilities(zonos)
-            self.assertEqual("clone-nianqingshuoshuren-zonos3-v4", OMNIVOICE_DEFAULT_PRESET_ID)
-            self.assertNotEqual(DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID)
+            self.assertEqual("clone-xinpaishuoshuren-zonos3-v2", OMNIVOICE_DEFAULT_PRESET_ID)
+            self.assertEqual(DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID)
             self.assertEqual(DEFAULT_PRESET_ID, capabilities_zonos["default_preset_id"])
             self.assertEqual(OMNIVOICE_DEFAULT_PRESET_ID,
                              capabilities_zonos["default_preset_ids"][OMNIVOICE_ENGINE])
@@ -114,10 +114,14 @@ class OmniVoiceConfigTests(unittest.TestCase):
             omni = self.settings_for(Path(root), OMNIVOICE_ENGINE)
             self.assertEqual(OMNIVOICE_DEFAULT_PRESET_ID, capabilities(omni)["default_preset_id"])
             with closing(connect(omni)) as db:
+                for engine in (ENGINE, OMNIVOICE_ENGINE):
+                    xin_pai = snapshot(db, omni, "clone-xinpaishuoshuren-zonos3-v1", None, engine)
+                    self.assertEqual(DEFAULT_PRESET_ID, xin_pai["voice_preset_version_id"])
+                    self.assertEqual("clone:xinpaishuoshuren-zonos3-v2", xin_pai["generation"]["speaker"])
                 migrated = snapshot(db, omni, "clone-nianqingshuoshuren-zonos3-v2", None)
                 self.assertEqual(migrated, snapshot(db, omni, "clone-nianqingshuoshuren-zonos3-v3", None))
                 liluo = snapshot(db, omni, "clone-liluoshuoshuren-zonos3-v1", None)
-            self.assertEqual(OMNIVOICE_DEFAULT_PRESET_ID, migrated["voice_preset_version_id"])
+            self.assertEqual("clone-nianqingshuoshuren-zonos3-v4", migrated["voice_preset_version_id"])
             self.assertEqual("clone:nianqingshuoshuren-zonos3-v4", migrated["generation"]["speaker"])
             self.assertEqual("clone-liluoshuoshuren-zonos3-v2", liluo["voice_preset_version_id"])
             self.assertEqual("clone:liluoshuoshuren-zonos3-v2", liluo["generation"]["speaker"])

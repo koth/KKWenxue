@@ -158,9 +158,11 @@ class SynthesisRelayInstrumentedTest {
     }
     @Test fun enginesUseTheirOwnDefaultAndAcceptExplicitVoiceChoices() {
         val defaults = listOf(
-            Triple(SynthesisPayload.DEFAULT_ENGINE, "clone-xinpaishuoshuren-zonos3-v1", "新派说书人"),
-            Triple(SynthesisPayload.OMNIVOICE_ENGINE, "clone-nianqingshuoshuren-zonos3-v4", "青年说书人"),
+            Triple(SynthesisPayload.DEFAULT_ENGINE, "clone-xinpaishuoshuren-zonos3-v2", "新派说书人"),
+            Triple(SynthesisPayload.OMNIVOICE_ENGINE, "clone-xinpaishuoshuren-zonos3-v2", "新派说书人"),
         )
+        assertEquals(SynthesisPayload.XINPAI_VOICE_ID,
+            SynthesisPayload.currentVoiceId("clone-xinpaishuoshuren-zonos3-v1"))
         assertEquals(SynthesisPayload.QINGNIAN_VOICE_ID,
             SynthesisPayload.currentVoiceId("clone-nianqingshuoshuren-zonos3-v2"))
         assertEquals(SynthesisPayload.QINGNIAN_VOICE_ID,

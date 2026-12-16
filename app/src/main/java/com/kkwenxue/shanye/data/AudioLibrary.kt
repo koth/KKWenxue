@@ -480,7 +480,8 @@ class AudioLibrary(private val context: Context) : SQLiteOpenHelper(context, "sh
             SynthesisPayload.LILUO_VOICE_ID, "clone:liluoshuoshuren-zonos3-v2",
             "clone-liluoshuoshuren-zonos3-v1", "clone:liluoshuoshuren-zonos3-v1" -> "利落说书人"
             SynthesisPayload.SHUOSHUREN3_VOICE_ID, "clone:shuoshuren3-zonos3-v1" -> "说书人3"
-            SynthesisPayload.XINPAI_VOICE_ID, "clone:xinpaishuoshuren-zonos3-v1" -> "新派说书人"
+            SynthesisPayload.XINPAI_VOICE_ID, "clone:xinpaishuoshuren-zonos3-v2",
+            "clone-xinpaishuoshuren-zonos3-v1", "clone:xinpaishuoshuren-zonos3-v1" -> "新派说书人"
             else -> if (speaker.startsWith("clone:")) "克隆音色" else speaker.replace('_', ' ')
         }
         return AudioChapter(

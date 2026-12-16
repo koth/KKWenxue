@@ -866,8 +866,8 @@ class LocalSynthesisEngine:
 
     def preview_choices(self, payload, library, voice_catalog):
         chapter = library.payload(payload["book_id"], [payload["chapter_id"]])[0]
-        entry = voice_catalog.entry(payload.get("voice_preset_version_id", "")) or {}
         engine = payload.get("local_engine") or self.default_engine
+        entry = voice_catalog.entry(payload.get("voice_preset_version_id", ""), engine=engine) or {}
         groups = self._passages(chapter, engine, entry, payload.get("export"))
         result = {"items": [part.summary(i) for i, part in enumerate(groups, 1)]}
         if engine == VOXTREAM_ENGINE:
@@ -937,7 +937,7 @@ class LocalSynthesisEngine:
         if len(chapter_ids) != 1:
             raise ValueError("离线试听一次只能选择一个章节")
         voice_id = payload.get("voice_preset_version_id", "")
-        entry = voice_catalog.entry(voice_id)
+        entry = voice_catalog.entry(voice_id, engine=engine)
         if entry is None:
             raise ValueError("服务器离线时只能试听本地音色或 Libra-TTS 内置音色")
         if engine == OMNIVOICE_ENGINE and not entry.get("omnivoice_ready"):

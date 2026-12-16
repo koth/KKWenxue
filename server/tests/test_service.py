@@ -18,7 +18,7 @@ from server.artifacts import available, create_bundle
 from server.catalog import DomainError, import_sqlite, resolve
 from server.cli import create_demo, import_artifact, audit
 from server.config import ENGINE, Settings
-from server.voices import DEFAULT_PRESET_ID, DEFAULT_CLONE_ID, OMNIVOICE_DEFAULT_PRESET_ID
+from server.voices import DEFAULT_PRESET_ID, DEFAULT_CLONE_ID, QINGNIAN_PRESET_ID
 from server.tests.fixtures import install_test_voice
 from server.db import initialize, connect, backup
 from server.jobs import submit, detail, action, claim, release, recover, assert_owner
@@ -198,7 +198,7 @@ class ServiceTests(unittest.TestCase):
         client = TestClient(create_app(self.settings))
         client.headers["X-Service-Token"] = self.settings.token_file.read_text()
         presets = client.get("/api/v1/presets").json()["items"]
-        self.assertEqual({DEFAULT_PRESET_ID, OMNIVOICE_DEFAULT_PRESET_ID,
+        self.assertEqual({DEFAULT_PRESET_ID, QINGNIAN_PRESET_ID,
                           "clone-liluoshuoshuren-zonos3-v2", "clone-linchuan-zonos3-v1", saved},
                          {p["id"] for p in presets})
         self.assertTrue(all("<|endofprompt|>" not in p["instruct"] for p in presets))
@@ -211,7 +211,7 @@ class ServiceTests(unittest.TestCase):
                 'clone:nianqingshuoshuren-zonos3-v4',
                 'clone:liluoshuoshuren-zonos3-v2',
                 'clone:upload-74aafeb754c30a3bdb9a0f0c',
-                'clone:xinpaishuoshuren-zonos3-v1',
+                'clone:xinpaishuoshuren-zonos3-v2',
                 'clone:shuoshuren3-zonos3-v1',
             ],
             [v['speaker'] for v in caps['voices']],

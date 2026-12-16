@@ -65,13 +65,13 @@ class VoiceCatalogTests(unittest.TestCase):
             root = Path(temporary)
             catalog = LocalVoiceCatalog(LocalVoiceEncoder(), root, custom_root=root / "custom")
             voices = [
-                {"preset_id": "clone-xinpaishuoshuren-zonos3-v1", "label": "新派说书人"},
+                {"preset_id": "clone-xinpaishuoshuren-zonos3-v2", "label": "新派说书人"},
                 {"preset_id": "clone-nianqingshuoshuren-zonos3-v4", "label": "青年说书人"},
                 {"preset_id": "clone-liluoshuoshuren-zonos3-v2", "label": "利落说书人"},
             ]
             defaults = {
                 "zonos3-mini-ggml-cuda": voices[0]["preset_id"],
-                "omnivoice-0.2.1-cuda": voices[1]["preset_id"],
+                "omnivoice-0.2.1-cuda": voices[0]["preset_id"],
             }
             for voice in voices:
                 (root / (voice["label"] + ".mp3")).touch()
@@ -81,7 +81,14 @@ class VoiceCatalogTests(unittest.TestCase):
             offline = catalog.voices(OfflineRemote())
             self.assertEqual(1, sum(v["label"] == "利落说书人" for v in offline["voices"]))
             omni_id = offline["default_preset_ids"]["omnivoice-0.2.1-offline"]
-            self.assertEqual("青年说书人", catalog.entry(omni_id)["name"])
+            self.assertEqual("新派说书人", catalog.entry(omni_id)["name"])
+            self.assertEqual(offline["default_preset_id"], omni_id)
+            self.assertEqual(omni_id, catalog.entry("", engine="omnivoice-0.2.1-offline")["id"])
+            self.assertIsNone(catalog.entry("unknown", engine="omnivoice"))
+            for engine in ("herimor/voxtream3", "fishaudio/s1-mini"):
+                self.assertEqual("青年说书人", catalog.entry(offline["default_preset_ids"][engine])["name"])
+            youth_id = offline["default_preset_ids"]["herimor/voxtream3"]
+            self.assertEqual(youth_id, catalog.entry(youth_id, engine="omnivoice")["id"])
             self.assertEqual("参考逐字稿", catalog.entry(omni_id)["text"].read_text())
             liluo = next(v["preset_id"] for v in offline["voices"] if v["label"] == "利落说书人")
             self.assertEqual("新逐字稿", catalog.entry(liluo)["text"].read_text())

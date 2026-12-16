@@ -348,7 +348,7 @@ class LocalTtsModelPack(context: Context) {
             lower == "沉稳青年" -> "clone:chenwenqingnian-zonos3-v1"
             asset == LILUO_VOICE_ASSET -> "clone:liluoshuoshuren-zonos3-v2"
             asset == SHUOSHUREN3_VOICE_ASSET -> "clone:shuoshuren3-zonos3-v1"
-            asset == XINPAI_VOICE_ASSET -> "clone:xinpaishuoshuren-zonos3-v1"
+            asset == XINPAI_VOICE_ASSET -> "clone:xinpaishuoshuren-zonos3-v2"
             lower == "ganlianshuoshuren" -> "clone:upload-74aafeb754c30a3bdb9a0f0c"
             lower.contains("shuoshuren1") -> "clone:upload-53677481cc5fa643ef6413ff"
             lower.contains("shuoshuren2") -> "clone:upload-8b3a4bdcb1e3db46b0f78b89"

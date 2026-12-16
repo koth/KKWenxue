@@ -1,6 +1,6 @@
 """Published ZONOS3 voice versions shared by Android and the workbench."""
 
-DEFAULT_CLONE_ID = "xinpaishuoshuren-zonos3-v1"
+DEFAULT_CLONE_ID = "xinpaishuoshuren-zonos3-v2"
 DEFAULT_VOICE_NAME = "新派说书人"
 DEFAULT_PRESET_ID = "clone-" + DEFAULT_CLONE_ID
 SHUOSHUREN3_CLONE_ID = "shuoshuren3-zonos3-v1"
@@ -11,9 +11,10 @@ OLD_LILUO_PRESET_ID = "clone-" + OLD_LILUO_CLONE_ID
 QINGNIAN_CLONE_ID = "nianqingshuoshuren-zonos3-v4"
 QINGNIAN_PRESET_ID = "clone-" + QINGNIAN_CLONE_ID
 QINGNIAN_VOICE_NAME = "青年说书人"
-OMNIVOICE_DEFAULT_PRESET_ID = QINGNIAN_PRESET_ID
+OMNIVOICE_DEFAULT_PRESET_ID = DEFAULT_PRESET_ID
 # Resolve older client selections only when a new snapshot is created.
 REPLACED_PRESETS = {
+    "clone-xinpaishuoshuren-zonos3-v1": DEFAULT_PRESET_ID,
     OLD_LILUO_PRESET_ID: LILUO_PRESET_ID,
     "clone-nianqingshuoshuren-zonos3-v2": QINGNIAN_PRESET_ID,
     "clone-nianqingshuoshuren-zonos3-v3": QINGNIAN_PRESET_ID,
