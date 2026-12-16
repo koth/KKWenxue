@@ -27,12 +27,14 @@ class PreviewPassage:
                 "text": "".join(item["spoken_text"].strip() for item in self.items)}
 
 
-def preview_passages(chapter, *, units_per_second, speed=1.0):
+def preview_passages(chapter, *, units_per_second, speed=1.0, rate_includes_pauses=False):
     if not math.isfinite(speed) or speed <= 0:
         raise ValueError("试听语速必须是正数")
     def seconds(text):
-        punctuation = sum(0.35 if ch in "。！？!?" else 0.18 for ch in text if ch in "。！？!?，,；;：:")
-        return (speech_units(text) / units_per_second + punctuation) / speed
+        duration = speech_units(text) / units_per_second
+        if not rate_includes_pauses:
+            duration += sum(0.35 if ch in "。！？!?" else 0.18 for ch in text if ch in "。！？!?，,；;：:")
+        return duration / speed
 
     items = [s for s in chapter["segments"] if s["sentence_index"] >= 0 and has_spoken_content(s["spoken_text"])]
     if not items:

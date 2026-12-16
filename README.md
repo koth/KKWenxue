@@ -72,6 +72,37 @@ uv pip sync --python .venv/Scripts/python.exe server/requirements-dev-lock.txt
 
 服务器离线时，工作台不会再把「先试听一段」请求转发到失效的 SSH 隧道：只要本机已有 `zonos3-cli`、`backbone-ptq.gguf`、`zac-keep2.gguf` 和 `sounds/*.codes.npy`，会自动切换到本地 GGML CPU 推理，生成一段本地 WAV 试听。OmniVoice 也支持离线试听：Apple Silicon Mac 安装 `uv` 后运行 `bash local/setup_omnivoice.sh`，Windows 运行 `powershell -ExecutionPolicy Bypass -File local/setup_omnivoice.ps1`。首次安装需联网下载依赖和权重；完成后重启工作台，在「声音设置 → 离线试听引擎」选择 OmniVoice。Mac 优先使用 MPS，MPS 不可用时使用 CPU，也可在启动工作台前设置 `SHANYE_OMNIVOICE_DEVICE=cpu` 强制使用 CPU。音色需要 `sounds/` 下的参考音频及同名 `.txt` 逐字稿，无需预编码文件，试听不连接服务器。Apple Silicon 还可以执行 `bash local/setup_libra_tts.sh` 准备 [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) 的 MLX 模型；完成后离线引擎列表会显示 Libra-TTS，并提供 Nina、Sofia、Aliya、Maya、Omar、Jon、Bob、Sam 八个内置音色。Libra-TTS 使用内置音色，不读取 ZONOS3/OmniVoice 的参考录音。离线试听限制为单章、单段预览，不创建服务器持久任务；完整章节合成仍需要服务器。ZONOS3 模型默认查找 `tmp/zonos3-mini/ZONOS3-Mini-main/servers/ggml/gguf`，OmniVoice 模型默认查找 `tmp/omnivoice-model`，Libra-TTS 模型默认查找 `.workbench/models/Libra-TTS`，也可用 `SHANYE_LOCAL_TTS_ROOT` / `SHANYE_LOCAL_TTS_MODEL_DIR` / `SHANYE_OMNIVOICE_MODEL_DIR` / `SHANYE_LIBRA_TTS_MODEL_DIR` 覆盖。
 
+**VoXtream3 普通话离线试听** 需要 Git、`uv` 和 FFmpeg。首次安装时联网运行以下命令，安装脚本会创建独立的 Python 3.11 环境，将 [herimor/voxtream3](https://huggingface.co/herimor/voxtream3)、Mimi、声纹权重和词典下载到 `.workbench/models/voxtream3/`，共约 1.35 GB。启动和试听时只用本地文件。
+
+```sh
+.venv/Scripts/python.exe -m local.setup_voxtream3
+npm --prefix web run build
+.venv/Scripts/python.exe -m local.launcher --offline --open
+```
+
+VoXtream3 就绪后是离线试听的首选引擎，默认使用「青年说书人」。在「声音设置 → 离线试听引擎」可切换回其他引擎。显式设置的 `SHANYE_LOCAL_TTS_ENGINE` 优先。安装脚本在检测到 `nvidia-smi` 时安装 CUDA 12.8 版 PyTorch，可加 `--cpu` 安装 CPU 版。推理优先使用 CUDA，可通过 `SHANYE_VOXTREAM3_DEVICE`（`auto`、`cuda` 或 `cpu`）、`SHANYE_VOXTREAM3_PYTHON`、`SHANYE_VOXTREAM3_MODEL_DIR` 和 `SHANYE_VOXTREAM3_TIMEOUT`（默认 900 秒）覆盖设置。
+
+在 `sounds/` 放入 3–30 秒的参考录音即可试听，无需预编码。模型最多用前 20 秒提取音色。「启用语速控制（Use speaking rate control）」默认勾选。
+
+- **按参考录音估算**是工作台提供的选项。有同名 UTF-8 `.txt` 逐字稿时，默认根据逐字稿和去掉首尾静音的完整录音估算平均语速，乘以滑块倍速后传给模型，范围为每秒 2–6 个音节。
+- **手动指定音节数（SPS）**与[官方演示](https://github.com/herimor/voxtream/blob/main/voxtream/utils/app_demo.py)一致。目标范围是每秒 2–6 个音节，步长为 0.1，初始值为 4.0。缺少有效逐字稿时默认使用此模式。生成中可在对应任务的「调整后续语音」处修改目标。每帧读取一次最新目标，已经生成的部分保持不变。多次调速后可在任务中查看模型实际采用的目标和时间点。
+- **关闭语速控制**时，模型自行决定语速。以上模式都不做后期变速。目标值用于引导推理，实际发音和停顿随文本变化，播放器倍速独立生效。
+
+**Fish Audio S1-mini 离线试听** 需要 Git、`uv` 和 FFmpeg。首次安装前，用自己的 Hugging Face 账号在 [fishaudio/s1-mini 模型页](https://huggingface.co/fishaudio/s1-mini) 确认访问条件。下列命令在仓库根目录运行，已登录且有下载权限可直接执行第三行。
+
+```powershell
+.venv/Scripts/python.exe -m local.setup_fish_s1 --runtime-only
+.workbench/fish-s1/.venv/Scripts/hf.exe auth login
+.venv/Scripts/python.exe -m local.setup_fish_s1
+.venv/Scripts/python.exe -m local.launcher --offline --open
+```
+
+Linux/macOS 将 `Scripts/python.exe` 和 `Scripts/hf.exe` 分别换成 `bin/python` 和 `bin/hf`。安装脚本在 `.workbench/fish-s1/` 准备独立环境及[兼容 S1 的 Fish Speech 版本](https://github.com/fishaudio/fish-speech/tree/d3df50503b36314a964f66cac1af1e19e95bcfa3)，约 3.6 GB 的权重默认放在 `.workbench/models/s1-mini/`。已有模型可设置 `SHANYE_FISH_S1_MODEL_DIR` 指向包含 `model.pth`、`codec.pth`、`config.json`、`tokenizer.tiktoken` 和 `special_tokens.json` 的目录，或直接使用 Hugging Face 本地缓存。
+
+重启工作台，在「声音设置 → 离线试听引擎」选择 **Fish Audio S1-mini**，默认使用「青年说书人」。也可在 `sounds/` 放入 3–30 秒的参考录音和同名 UTF-8 `.txt` 逐字稿，无需 `.codes.npy`。推理优先使用 CUDA，也支持 CPU。可用 `SHANYE_FISH_S1_DEVICE=cpu`、`SHANYE_FISH_S1_PYTHON`、`SHANYE_FISH_S1_TIMEOUT`（默认 900 秒）覆盖设置。试听时只读取本地文件，缺少模型时会禁用此选项。
+
+S1-mini 的「成品语速」以参考录音的平均语速为基准。工作台根据逐字稿和录音时长估算语速，排除首尾静音，保留句中停顿。合成后分段校准并保持音高，1.0× 尽量贴近参考，0.9× 比参考慢约一成。为避免拉伸失真，自动校准有幅度限制。播放器倍速独立生效。
+
 重新生成 App 预置音色的 `.codes.npy` 文件时，请按 [本地 TTS 音色编码文档](docs/local-tts-voice-encoding.md) 操作。Windows 下编码器的可执行文件和 `ggml` DLL 位于不同目录，且应先将参考音频转换为 ASCII 路径的 44.1kHz 单声道 WAV。
 
 Android 0.9.52 可在「听书 → 合成与导入」中直接选择本地书籍、从 1 开始的目录序号或范围、合成引擎、音色与 0.8×–1.2×成品语速，派发到公网任务服务器。退出 App 后服务器继续执行。本机派发的任务完成后自动下载并导入，优先局域网直连，连接失败才申请中转上传；断网自动重试、保留断点，离开页面后由持久后台任务继续，导入后可离线播放。「服务器任务」展示合成、下载与重试进度；合成失败自动按预算重试，最终失败可点「重试并跳过内容校验」，仅本次人工重试跳过校验并复用已成功音频，其他新任务仍正常校验。支持分页、任务 ID 查找、派发状态核对、播放器五档倍速和按语音段进度跟踪原文自动翻页。服务器地址和中转凭据在「服务器」中填写或导入连接配置，凭据使用 Android Keystore 加密且不参与备份；手机不持有 GPU 服务的管理凭据。每批 1–100 章；多章节会按阅读顺序拆成独立的逐章任务，当前章成功或明确失败后自动继续下一章，单章失败不再堵塞整批，断网或进程重启后从持久化队列恢复。完整说明见 [App 云端合成](docs/android-cloud-synthesis.md)。

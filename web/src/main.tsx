@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, mutate, pending, uploadReference } from "./api";
-import { chapterArtifacts, completeArtifactIds } from "./artifacts";
+import { chapterArtifacts, completeArtifactIds, voxtreamRateLabel } from "./artifacts";
 import "./style.css";
 
 type Chapter = {
@@ -258,6 +258,34 @@ function MiniMaxVoiceDesignPanel() {
   );
 }
 
+function LiveSpeakingRate({job, onError}: {job: any; onError: (message: string) => void}) {
+  const [rate, setRate] = useState<number | null>(null);
+  const value = rate ?? job.speaking_rate_sps;
+  useEffect(() => {
+    if (rate === null) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api(`/api/v1/jobs/${job.id}/actions`, {
+        action: "set-speaking-rate", speaking_rate_sps: rate,
+      }).catch((e) => {
+        if (active) {
+          setRate(null);
+          onError(e.message);
+        }
+      });
+    }, 60);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [job.id, rate, onError]);
+  return (
+    <label className="live-speaking-rate">
+      调整后续语音
+      <input type="range" min="2" max="6" step="0.1" value={value}
+        onChange={(event) => setRate(Number(event.target.value))} />
+      <output>{value.toFixed(2)} 音节/秒</output>
+    </label>
+  );
+}
+
 function App() {
   const [books, setBooks] = useState<any[]>([]),
     [book, setBook] = useState(""),
@@ -276,7 +304,12 @@ function App() {
     [current, setCurrent] = useState<Chapter | null>(null);
   const previewChapterId = current?.id || selected[0] || "";
   const [passageId, setPassageId] = useState("");
-  const [passagePlan, setPassagePlan] = useState<{key: string; items: PreviewPassage[]} | null>(null);
+  const [passagePlan, setPassagePlan] = useState<{
+    key: string; items: PreviewPassage[]; speakingRate?: number | null;
+  } | null>(null);
+  const [useSpeakingRateControl, setUseSpeakingRateControl] = useState(true);
+  const [rateSource, setRateSource] = useState("reference");
+  const [manualSps, setManualSps] = useState(4);
   const [presets, setPresets] = useState<any[]>([]),
     [preset, setPreset] = useState(""),
     [voices, setVoices] = useState<any[]>([]),
@@ -374,20 +407,18 @@ function App() {
   const localEngineChoices = Object.values(localTts?.engines || {}) as any[];
   const activeLocalEngine =
     localEngine || localTts?.engine || localEngineChoices.find((item) => item.available)?.id || "";
-  const presetReadyForCurrentEngine = (item: any) =>
-    connected
-      ? item?.voice?.engines
-        ? item.voice.engines.includes(selectedServerEngine || serverEngine)
-        : presetIsReady(item)
-      : activeLocalEngine === "omnivoice-0.2.1-offline"
-        ? item?.voice?.engines
-          ? item.voice.engines.includes("omnivoice")
-          : item?.omnivoice_ready === true || item?.voice?.omnivoice_ready === true
-        : activeLocalEngine === "libra-tts-0.1.1-offline"
-          ? item?.voice?.engines?.includes("libra") === true
-          : item?.voice?.engines
-            ? item.voice.engines.includes("zonos3")
-            : presetIsReady(item);
+  const fishPreview = !connected && activeLocalEngine === "fishaudio/s1-mini";
+  const voxPreview = !connected && activeLocalEngine === "herimor/voxtream3";
+  function presetReadyForCurrentEngine(item: any) {
+    const engines = item?.voice?.engines;
+    if (connected) return engines?.includes(selectedServerEngine || serverEngine) ?? presetIsReady(item);
+    if (fishPreview || voxPreview) return engines?.includes(activeLocalEngine) === true;
+    if (activeLocalEngine === "omnivoice-0.2.1-offline") {
+      return engines?.includes("omnivoice") ?? (item?.omnivoice_ready === true || item?.voice?.omnivoice_ready === true);
+    }
+    if (activeLocalEngine === "libra-tts-0.1.1-offline") return engines?.includes("libra") === true;
+    return engines?.includes("zonos3") ?? presetIsReady(item);
+  }
   async function refresh() {
     let localBooks: any;
     try {
@@ -588,24 +619,38 @@ function App() {
       active = false;
     };
   }, [artifact, current?.current_revision]);
+  const supportsSps = voxPreview && localTts?.engines?.[activeLocalEngine]?.supports_sps;
+  const hasTranscript = presets.find((item) => item.id === preset)?.voice?.transcript_available;
+  const useManualRate = supportsSps && (rateSource === "manual" || !hasTranscript);
+  const previewSpeed = voxPreview
+    ? {
+        speed: useSpeakingRateControl && !useManualRate ? speed : 1,
+        use_speaking_rate_control: useSpeakingRateControl,
+        ...(useSpeakingRateControl && useManualRate ? {speaking_rate_sps: manualSps} : {}),
+      }
+    : { speed };
   const passageRequest = !connected && book && previewChapterId && preset && activeLocalEngine
     ? JSON.stringify({book_id: book, chapter_id: previewChapterId, local_engine: activeLocalEngine,
-        voice_preset_version_id: preset, export: {speed}, revision_id: current?.current_revision})
+        voice_preset_version_id: preset, export: previewSpeed, revision_id: current?.current_revision})
     : "";
   useEffect(() => {
     if (!passageRequest) return;
     let active = true;
     const timer = window.setTimeout(() => {
       api("/api/v1/local-preview-passages", JSON.parse(passageRequest))
-        .then(({items}) => { if (active) setPassagePlan({key: passageRequest, items}); })
+        .then(({items, speaking_rate_sps}) => {
+          if (active) setPassagePlan({key: passageRequest, items, speakingRate: speaking_rate_sps});
+        })
         .catch((e) => { if (active) setError(e.message); });
     }, 120);
     return () => { active = false; window.clearTimeout(timer); };
   }, [passageRequest]);
   const passages = passagePlan?.key === passageRequest ? passagePlan.items : null;
+  const targetRate = passagePlan?.key === passageRequest ? passagePlan.speakingRate : null;
   const passage = passages?.find((part) => part.id === passageId) || passages?.[0];
   const isClone = speaker.startsWith("clone:");
   const currentVoice = voices.find((v) => v.speaker === speaker);
+  const voxReferenceRate = voxPreview && hasTranscript && !useManualRate;
   const builtinPresets = presets.filter((p) => p.builtin);
   const savedPresets = presets.filter((p) => !p.builtin);
   const dirty =
@@ -703,6 +748,7 @@ function App() {
       chapter_ids: chosen,
       ...(preview && localOfflineReady
         ? { local_only: true, local_engine: activeLocalEngine,
+            export: { ...payload.export, ...previewSpeed },
             ...(passage ? { preview_passage_id: passage.id } : {}) }
         : {}),
     };
@@ -1176,7 +1222,7 @@ function App() {
                           <span>
                             {a.complete ? "完整章节" : a.preview_segment_number ? previewLabel(a.preview_segment_number) : "试听片段"}
                             <small>
-                              {a.id.slice(0, 12)}
+                              {a.rateLabel || a.id.slice(0, 12)}
                               {a.duration_ms
                                 ? ` · ${seconds(a.duration_ms)}`
                                 : ""}
@@ -1302,7 +1348,8 @@ function App() {
               >
                 {localEngineChoices.map((engine) => (
                   <option key={engine.id} value={engine.id} disabled={!engine.available}>
-                    {engine.label}{engine.available ? ` · ${engine.device}` : " · 未就绪"}
+                    {engine.label}{engine.available ? ` · ${engine.device}`
+                      : engine.missing?.length ? ` · 缺少${engine.missing.join("、")}` : " · 未就绪"}
                   </option>
                 ))}
               </select>
@@ -1365,13 +1412,20 @@ function App() {
                 {isClone ? presets.find((item) => item.id === preset)?.name || "参考音色" : currentVoice?.label?.split(" · ")[0] || speaker}
               </b>
               <small>
-                {isClone
+                {voxPreview ? "使用参考录音克隆音色 · 普通话"
+                  : fishPreview ? "使用参考录音和同名 .txt 逐字稿" : isClone
                   ? "跟随参考音频 · 请先试听"
                   : currentVoice?.description || "参考音色 · 请先试听"}
               </small>
             </div>
             <span>ZH</span>
           </div>
+          {fishPreview && !preset && (
+            <p className="helper">请在 sounds/ 中放入 3–30 秒参考录音和同名 UTF-8 逐字稿，再刷新页面。</p>
+          )}
+          {voxPreview && !preset && (
+            <p className="helper">请在 sounds/ 中放入 3–30 秒参考录音，再刷新页面。可选配同名 UTF-8 逐字稿。</p>
+          )}
           {!isClone && currentVoice && (
             <p className="helper voice-origin">
               {currentVoice.native_language}原生音色 · 当前朗读普通话
@@ -1432,28 +1486,52 @@ function App() {
             </div>
           )}
           <div className="setting-divider" />
+          {voxPreview && (
+            <label className="clone-check">
+              <input
+                type="checkbox"
+                checked={useSpeakingRateControl}
+                onChange={(e) => setUseSpeakingRateControl(e.target.checked)}
+              />
+              <span>启用语速控制（Use speaking rate control）</span>
+            </label>
+          )}
+          {supportsSps && useSpeakingRateControl && (
+            <label className="field-label">
+              语速来源
+              <select aria-label="语速来源" value={useManualRate ? "manual" : "reference"}
+                onChange={(e) => setRateSource(e.target.value)}>
+                <option value="reference" disabled={!hasTranscript}>
+                  {hasTranscript ? "按参考录音和逐字稿估算" : "参考语速 · 缺少逐字稿"}
+                </option>
+                <option value="manual">手动指定音节数（SPS）</option>
+              </select>
+            </label>
+          )}
           <div className="slider-label">
-            <span>成品语速</span>
+            <span>{useManualRate ? "目标语速（SPS）" : voxPreview ? "生成语速" : "成品语速"}</span>
             <b>
-              {speed.toFixed(2).replace(/0$/, "")}
-              <small>×</small>
+              {voxPreview && !useSpeakingRateControl ? "模型自动"
+                : useManualRate ? <>{manualSps.toFixed(1)}<small> 音节/秒</small></>
+                : <>{speed.toFixed(2).replace(/0$/, "")}<small>×</small></>}
             </b>
           </div>
           <input
             type="range"
-            aria-label="成品语速"
-            min="0.75"
-            max="1.5"
-            step="0.05"
-            value={speed}
-            onChange={(e) => setSpeed(Number(e.target.value))}
+            aria-label={useManualRate ? "目标语速（SPS）" : voxPreview ? "生成语速" : "成品语速"}
+            disabled={voxPreview && !useSpeakingRateControl}
+            min={useManualRate ? 2 : 0.75}
+            max={useManualRate ? 6 : 1.5}
+            step={useManualRate ? 0.1 : 0.05}
+            value={useManualRate ? manualSps : speed}
+            onChange={(e) => (useManualRate ? setManualSps : setSpeed)(Number(e.target.value))}
           />
           <div className="range-labels">
-            <span>0.75×</span>
-            <span>1.0× 自然</span>
-            <span>1.5×</span>
+            <span>{useManualRate ? "2.0" : "0.75×"}</span>
+            <span>{useManualRate ? "4.0 默认" : fishPreview || voxReferenceRate ? "1.0× 参考语速" : "1.0× 自然"}</span>
+            <span>{useManualRate ? "6.0" : "1.5×"}</span>
           </div>
-          <label className="pause-setting">
+          {!voxPreview && <label className="pause-setting">
             <span>句间停顿</span>
             <span>
               <input
@@ -1467,9 +1545,20 @@ function App() {
               />{" "}
               ms
             </span>
-          </label>
+          </label>}
           <p className="helper">
-            成品倍速通过 CPU 处理，保留原音高；播放器倍速单独设置。
+            {voxPreview
+              ? !useSpeakingRateControl
+                ? "由 VoXtream3 自行决定语速。"
+                : <>
+                    {!useManualRate && targetRate != null && <strong>目标 {targetRate.toFixed(2)} 音节/秒。 </strong>}
+                    {useManualRate ? "直接设置每秒音节数，参考录音用于克隆音色。"
+                      : voxReferenceRate ? "1.0× 跟随参考录音的平均语速。" : "缺少逐字稿，1.0× 按每秒 4 个音节生成。"}
+                    {supportsSps && "生成时可在任务列表调整后续语速。"}
+                  </>
+              : fishPreview
+              ? "按参考录音和逐字稿估算平均语速，合成后分段校准，保留原音高。播放器倍速单独设置。"
+              : "成品倍速通过 CPU 处理，保留原音高；播放器倍速单独设置。"}
           </p>
           <label className="clone-check">
             <input
@@ -1535,6 +1624,7 @@ function App() {
               dirty ||
               !previewReady ||
               (localOfflineReady && !passages) ||
+              ((fishPreview || voxPreview) && !presetReadyForCurrentEngine(presets.find((p) => p.id === preset))) ||
               (!current && !selected.length)
             }
             onClick={() => run(() => submit(true))}
@@ -1589,9 +1679,22 @@ function App() {
                       ? previewLabel(j.preview_segment_number)
                       : `${j.chapters.length} 章合成`}
                   <small>
-                    {j.config.preset_name || "ZIP"} · {j.id.slice(0, 8)}
+                    {j.config.preset_name || "ZIP"} · {voxtreamRateLabel(j.config) || j.id.slice(0, 8)}
                   </small>
                 </b>
+                {j.state === "running" && j.speaking_rate_sps != null && (
+                  <LiveSpeakingRate job={j} onError={setError} />
+                )}
+                {j.config.speaking_rate_changes?.length > 1 && (
+                  <details>
+                    <summary>查看模型采用的语速</summary>
+                    {j.config.speaking_rate_changes.map((change: {start_ms: number; sps: number}) => (
+                      <p key={change.start_ms}>
+                        从 {(change.start_ms / 1000).toFixed(2)} 秒起 · {change.sps.toFixed(2)} 音节/秒
+                      </p>
+                    ))}
+                  </details>
+                )}
                 <span>
                   {j.error ||
                     j.errors[0]?.error ||

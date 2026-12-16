@@ -1182,6 +1182,21 @@ h1 > span {
   min-width: 0;
   flex: 1;
 }
+.live-speaking-rate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: #526447;
+  font-variant-numeric: tabular-nums;
+}
+.live-speaking-rate input[type="range"] {
+  flex: 1;
+  min-width: 90px;
+  max-width: 230px;
+}
 .job-description > b {
   font-weight: 400;
   font-size: 11px;

@@ -14,9 +14,11 @@ import os
 from pathlib import Path
 import re
 from collections import deque
+import shutil
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 import urllib.error
@@ -27,6 +29,7 @@ import platform
 
 import numpy as np
 
+from . import fish_s1, voxtream3
 from .preview_passages import preview_passages, speech_units
 from server.text_normalization import normalize_tts_text
 from tts.common import digest, file_digest, has_spoken_content
@@ -36,6 +39,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL_ENGINE = "zonos3-mini-ggml-cpu-offline-server-v2"
 OMNIVOICE_ENGINE = "omnivoice-0.2.1-offline"
 LIBRA_ENGINE = "libra-tts-0.1.1-offline"
+FISH_S1_ENGINE = fish_s1.MODEL_ID
+VOXTREAM_ENGINE = voxtream3.MODEL_ID
+REFERENCE_ENGINES = {OMNIVOICE_ENGINE, FISH_S1_ENGINE, VOXTREAM_ENGINE}
 ZONOS_PREVIEW_MAX_TOKENS = 1800  # 15 codec frames/s, including headroom for slower voices.
 LIBRA_STYLES = {
     "warm",
@@ -88,7 +94,20 @@ class LocalSynthesisEngine:
         self.libra_python = self._find_libra_python()
         self.libra_model = self._find_libra_model()
         self.libra_backend = os.environ.get("SHANYE_LIBRA_TTS_BACKEND", "auto").strip() or "auto"
-        self.libra_package_ready = self._python_has_libra(self.libra_python)
+        self.libra_package_ready = self._python_has_packages(self.libra_python, "libra_tts")
+        self.fish_python = Path(os.environ.get("SHANYE_FISH_S1_PYTHON") or fish_s1.PYTHON).expanduser().absolute()
+        self.fish_model = fish_s1.find_model()
+        self.fish_runtime_ready = self._python_has_packages(
+            self.fish_python, "fish_speech", "torch", "torchaudio", "dac", "tiktoken"
+        )
+        self.ffmpeg = shutil.which("ffmpeg")
+        self.fish_device = os.environ.get("SHANYE_FISH_S1_DEVICE") or "auto"
+        self.vox_python = Path(os.environ.get("SHANYE_VOXTREAM3_PYTHON") or voxtream3.PYTHON).expanduser().absolute()
+        self.vox_model = voxtream3.find_model()
+        self.vox_runtime_ready = self._python_has_packages(
+            self.vox_python, "voxtream", "torch", "torchaudio", "moshi", "torchtune", "jieba", "pypinyin"
+        )
+        self.vox_device = os.environ.get("SHANYE_VOXTREAM3_DEVICE") or "auto"
 
     @staticmethod
     def _first_file(candidates):
@@ -195,17 +214,18 @@ class LocalSynthesisEngine:
             candidates.append(Path(sys.executable))
         files = [candidate for candidate in candidates if candidate.is_file()]
         for candidate in files:
-            if self._python_has_libra(candidate):
+            if self._python_has_packages(candidate, "libra_tts"):
                 return candidate
         return files[0] if files else None
 
     @staticmethod
-    def _python_has_libra(python):
-        if not python:
+    def _python_has_packages(python, *packages):
+        if not python or not python.is_file():
             return False
         try:
             completed = subprocess.run(
-                [str(python), "-c", "import importlib.util; raise SystemExit(0 if importlib.util.find_spec('libra_tts') else 1)"],
+                [str(python), "-c", "import importlib.util, sys; "
+                 "sys.exit(not all(importlib.util.find_spec(name) for name in sys.argv[1:]))", *packages],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -285,7 +305,7 @@ class LocalSynthesisEngine:
 
     @property
     def ready(self):
-        return self.zonos_ready or self.omnivoice_ready or self.libra_ready
+        return self.vox_ready or self.zonos_ready or self.omnivoice_ready or self.libra_ready or self.fish_ready
 
     @property
     def zonos_ready(self):
@@ -313,6 +333,38 @@ class LocalSynthesisEngine:
         )
 
     @property
+    def fish_missing(self):
+        missing = []
+        if not self.fish_runtime_ready:
+            missing.append("Python 环境")
+        if not fish_s1.model_ready(self.fish_model):
+            missing.append("模型")
+        if not self.ffmpeg:
+            missing.append("FFmpeg")
+        return missing
+
+    @property
+    def fish_ready(self):
+        return not self.fish_missing
+
+    @property
+    def vox_missing(self):
+        missing = []
+        if not self.vox_runtime_ready:
+            missing.append("Python 环境")
+        if not voxtream3.encoder_ready():
+            missing.append("ReDimNet2 声纹编码器")
+        if not voxtream3.model_ready(self.vox_model):
+            missing.append("模型或离线资源")
+        if not self.ffmpeg:
+            missing.append("FFmpeg")
+        return missing
+
+    @property
+    def vox_ready(self):
+        return not self.vox_missing
+
+    @property
     def default_engine(self):
         requested = os.environ.get("SHANYE_LOCAL_TTS_ENGINE", "").strip().lower()
         if requested in {"omnivoice", OMNIVOICE_ENGINE} and self.omnivoice_ready:
@@ -321,15 +373,33 @@ class LocalSynthesisEngine:
             return LOCAL_ENGINE
         if requested in {"libra", LIBRA_ENGINE} and self.libra_ready:
             return LIBRA_ENGINE
+        if requested == FISH_S1_ENGINE and self.fish_ready:
+            return FISH_S1_ENGINE
+        if self.vox_ready:
+            return VOXTREAM_ENGINE
         if self.zonos_ready:
             return LOCAL_ENGINE
         if self.omnivoice_ready:
             return OMNIVOICE_ENGINE
+        if not self.libra_ready and self.fish_ready:
+            return FISH_S1_ENGINE
         return LIBRA_ENGINE
 
     @property
     def status(self):
+        fish_missing = self.fish_missing
+        vox_missing = self.vox_missing
         engines = {
+            VOXTREAM_ENGINE: {
+                "id": VOXTREAM_ENGINE,
+                "label": "VoXtream3",
+                "available": not vox_missing,
+                "supports_sps": True,
+                "device": self.vox_device,
+                "python": str(self.vox_python),
+                "model_dir": str(self.vox_model),
+                "missing": vox_missing,
+            },
             LOCAL_ENGINE: {
                 "id": LOCAL_ENGINE,
                 "label": "ZONOS3-Mini",
@@ -355,6 +425,15 @@ class LocalSynthesisEngine:
                 "python": str(self.libra_python) if self.libra_python else "",
                 "model_dir": str(self.libra_model) if self.libra_model else "",
                 "voices": ["nina", "sofia", "aliya", "maya", "omar", "jon", "bob", "sam"],
+            },
+            FISH_S1_ENGINE: {
+                "id": FISH_S1_ENGINE,
+                "label": "Fish Audio S1-mini",
+                "available": not fish_missing,
+                "device": self.fish_device,
+                "python": str(self.fish_python),
+                "model_dir": str(self.fish_model),
+                "missing": fish_missing,
             },
         }
         if self.ready:
@@ -390,6 +469,9 @@ class LocalSynthesisEngine:
             libra_missing.append("libra-tts 包")
         if not self._libra_model_ready(self.libra_model):
             libra_missing.append("Libra-TTS 模型")
+        missing.extend(omni_missing + libra_missing)
+        missing.extend(f"S1-mini {name}" for name in fish_missing)
+        missing.extend(f"VoXtream3 {name}" for name in vox_missing)
         return {
             "available": False,
             "engine": self.default_engine,
@@ -397,7 +479,7 @@ class LocalSynthesisEngine:
             "binary": str(self.server_binary) if self.server_binary else "",
             "cli_binary": str(self.binary) if self.binary else "",
             "model_dir": str(self.model_dir) if self.model_dir else "",
-            "message": "本地试听不可用，缺少 " + "、".join(missing + omni_missing + libra_missing),
+            "message": "本地试听不可用，缺少 " + "、".join(missing),
         }
 
     def _libra_device(self):
@@ -600,40 +682,67 @@ class LocalSynthesisEngine:
                 ) from exc
             raise RuntimeError(f"本地 ZONOS3 服务连接失败：{exc.reason}") from exc
 
-    def _generate_omnivoice_wav(self, text, entry, export):
-        if not self.omnivoice_ready:
-            self._unavailable(OMNIVOICE_ENGINE)
+    def _generate_reference_wav(self, engine, text, entry, export, job=None):
+        if engine == VOXTREAM_ENGINE:
+            label = "VoXtream3"
+            command = [str(self.vox_python), "-m", "local.voxtream3", "--model", str(self.vox_model),
+                       "--device", self.vox_device, "--text", text, "--ref-audio", str(entry["audio"])]
+            target = voxtream3.preview_rate(entry, export or {})
+            timeout = os.environ.get("SHANYE_VOXTREAM3_TIMEOUT", "900")
+            if target is not None:
+                command.extend(["--speaking-rate", str(target)])
+                if job is not None:
+                    return self._run_voxtream_controlled(job, command, timeout, target)
+            return self._run_python_wav(label, command, timeout)
+        if engine == FISH_S1_ENGINE:
+            label = "Fish Audio S1-mini"
+            command = [str(self.fish_python), "-m", "local.fish_s1", "--model", str(self.fish_model),
+                       "--device", self.fish_device]
+            timeout = os.environ.get("SHANYE_FISH_S1_TIMEOUT", "900")
+        else:
+            label = "OmniVoice"
+            command = [str(self.omnivoice_python), str(ROOT / "local" / "omnivoice_infer.py"),
+                       "--model", str(self.omnivoice_model),
+                       "--device", os.environ.get("SHANYE_OMNIVOICE_DEVICE") or "auto",
+                       "--steps", os.environ.get("SHANYE_OMNIVOICE_STEPS", "32")]
+            timeout = os.environ.get("SHANYE_OMNIVOICE_TIMEOUT", "900")
         reference_text = ""
         if entry.get("text"):
             try:
-                reference_text = entry["text"].read_text(encoding="utf-8").strip()
-            except OSError as exc:
+                reference_text = entry["text"].read_text(encoding="utf-8-sig").strip()
+            except (OSError, UnicodeError) as exc:
                 raise ValueError(f"本地音色「{entry['name']}」的参考逐字稿无法读取") from exc
         if not reference_text:
             raise ValueError(
-                f"本地音色「{entry['name']}」缺少逐字稿；OmniVoice 离线试听需要声音旁边的同名 .txt"
+                f"本地音色「{entry['name']}」缺少逐字稿；{label} 离线试听需要声音旁边的同名 .txt"
             )
-        temporary = self.output / f".omnivoice-{uuid.uuid4().hex}.wav"
-        command = [
-            str(self.omnivoice_python),
-            str(ROOT / "local" / "omnivoice_infer.py"),
-            "--model",
-            str(self.omnivoice_model),
-            "--text",
-            text,
-            "--ref-audio",
-            str(entry["audio"]),
-            "--ref-text",
-            reference_text,
-            "--output",
-            str(temporary),
-            "--device",
-            os.environ.get("SHANYE_OMNIVOICE_DEVICE") or "auto",
-            "--steps",
-            os.environ.get("SHANYE_OMNIVOICE_STEPS", "32"),
-            "--speed",
-            str((export or {}).get("speed", 1.0)),
-        ]
+        command.extend(["--text", text, "--ref-audio", str(entry["audio"]), "--ref-text", reference_text,
+                        "--speed", str((export or {}).get("speed", 1.0))])
+        return self._run_python_wav(label, command, timeout)
+
+    def _run_voxtream_controlled(self, job, command, timeout, target):
+        with TemporaryDirectory(dir=self.output) as directory:
+            control = Path(directory) / "rate.txt"
+            with control.open("wb", buffering=0) as writer:
+                with self.lock:
+                    job["_rate_writer"] = writer
+                    job["speaking_rate_sps"] = target
+                try:
+                    audio = self._run_python_wav(
+                        "VoXtream3", [*command, "--rate-control", str(control)], timeout
+                    )
+                finally:
+                    with self.lock:
+                        job.pop("_rate_writer", None)
+                        job.pop("speaking_rate_sps", None)
+            # Only report changes the model consumed, including the initial target.
+            changes = json.loads(control.with_suffix(".json").read_text(encoding="utf-8"))
+            with self.lock:
+                job["config"] = {**job["config"], "speaking_rate_changes": changes}
+            return audio
+
+    def _run_python_wav(self, label, command, timeout):
+        temporary = self.output / f".preview-{uuid.uuid4().hex}.wav"
         environment = os.environ.copy()
         environment.update(
             {
@@ -642,11 +751,12 @@ class LocalSynthesisEngine:
                 "HF_DATASETS_OFFLINE": "1",
                 "TOKENIZERS_PARALLELISM": "false",
                 "PYTHONUNBUFFERED": "1",
+                "PYTHONUTF8": "1",
             }
         )
         try:
             completed = subprocess.run(
-                command,
+                [*command, "--output", str(temporary)],
                 cwd=str(ROOT),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -655,28 +765,23 @@ class LocalSynthesisEngine:
                 encoding="utf-8",
                 errors="replace",
                 env=environment,
-                timeout=int(os.environ.get("SHANYE_OMNIVOICE_TIMEOUT", "900")),
+                timeout=int(timeout),
                 check=False,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError("OmniVoice 本地试听超时；可降低试听文本或 SHANYE_OMNIVOICE_STEPS") from exc
-        finally:
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).strip()[-2400:]
+                raise RuntimeError(f"{label} 本地试听失败：{detail or '未知错误'}")
             if not temporary.is_file():
-                temporary.unlink(missing_ok=True)
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()[-2400:]
-            raise RuntimeError(f"OmniVoice 本地试听失败：{detail or '未知错误'}")
-        try:
+                raise RuntimeError(f"{label} 未生成有效 WAV")
             return temporary.read_bytes()
-        except OSError as exc:
-            raise RuntimeError("OmniVoice 未生成有效 WAV") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"{label} 本地试听超时") from exc
         finally:
             temporary.unlink(missing_ok=True)
 
     def _generate_libra_wav(self, text, entry, export, seed):
         if not self.libra_ready:
             self._unavailable(LIBRA_ENGINE)
-        temporary = self.output / f".libra-{uuid.uuid4().hex}.wav"
         speed = float((export or {}).get("speed", 1.0) or 1.0)
         pace = "fast" if speed >= 1.15 else "slow" if speed <= 0.9 else ""
         style = str(entry.get("instruct") or "").strip().lower()
@@ -691,8 +796,6 @@ class LocalSynthesisEngine:
             text,
             "--voice",
             str(entry.get("libra_voice") or "bob"),
-            "--output",
-            str(temporary),
             "--seed",
             str(seed),
         ]
@@ -700,48 +803,21 @@ class LocalSynthesisEngine:
             command.extend(("--style", style))
         if pace:
             command.extend(("--pace", pace))
-        environment = os.environ.copy()
-        environment.update(
-            {
-                "HF_HUB_OFFLINE": "1",
-                "TRANSFORMERS_OFFLINE": "1",
-                "HF_DATASETS_OFFLINE": "1",
-                "TOKENIZERS_PARALLELISM": "false",
-                "PYTHONUNBUFFERED": "1",
-            }
-        )
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=str(ROOT),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=environment,
-                timeout=int(os.environ.get("SHANYE_LIBRA_TTS_TIMEOUT", "900")),
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError("Libra-TTS 本地试听超时；可缩短试听文本或降低本机负载") from exc
-        finally:
-            if not temporary.is_file():
-                temporary.unlink(missing_ok=True)
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()[-2400:]
-            raise RuntimeError(f"Libra-TTS 本地试听失败：{detail or '未知错误'}")
-        try:
-            return temporary.read_bytes()
-        except OSError as exc:
-            raise RuntimeError("Libra-TTS 未生成有效 WAV") from exc
-        finally:
-            temporary.unlink(missing_ok=True)
+        return self._run_python_wav("Libra-TTS", command, os.environ.get("SHANYE_LIBRA_TTS_TIMEOUT", "900"))
 
     def _unavailable(self, engine=None):
         engine = engine or self.default_engine
         status = self.status
+        if engine == VOXTREAM_ENGINE:
+            raise LocalSynthesisUnavailable(
+                "VoXtream3 离线试听不可用，缺少 " + "、".join(self.vox_missing)
+                + "。请先运行 python -m local.setup_voxtream3，离线试听不会下载模型。"
+            )
+        if engine == FISH_S1_ENGINE:
+            raise LocalSynthesisUnavailable(
+                "Fish Audio S1-mini 离线试听不可用，缺少 " + "、".join(self.fish_missing)
+                + "。请先运行 python -m local.setup_fish_s1，离线试听不会下载模型。"
+            )
         if engine == OMNIVOICE_ENGINE:
             raise LocalSynthesisUnavailable(
                 "OmniVoice 离线试听不可用：请准备独立 Python 环境和本地模型；"
@@ -762,29 +838,41 @@ class LocalSynthesisEngine:
     def _passages(chapter, engine, entry, export):
         speed = float((export or {}).get("speed", 1))
         rate = 3.6
-        if engine == OMNIVOICE_ENGINE:
+        rate_includes_pauses = False
+        if engine == VOXTREAM_ENGINE:
+            target = voxtream3.preview_rate(entry, export or {})
+            # Keep the same selection at 1x for comparisons with control off.
+            rate = target if target is not None else voxtream3.preview_rate(entry, {})
+            speed = 1.0
+            rate_includes_pauses = True
+        elif engine in {OMNIVOICE_ENGINE, FISH_S1_ENGINE}:
             if entry.get("text") and entry.get("audio"):
                 try:
                     import soundfile as sf
-                    reference = entry["text"].read_text(encoding="utf-8")
+                    reference = entry["text"].read_text(encoding="utf-8-sig")
                     duration = sf.info(entry["audio"]).duration
                     if duration > 0 and has_spoken_content(reference):
                         rate = speech_units(reference) / duration
-                except (ImportError, OSError, RuntimeError):
+                        rate_includes_pauses = engine == FISH_S1_ENGINE
+                except (ImportError, OSError, RuntimeError, UnicodeError):
                     pass
         elif engine == LIBRA_ENGINE:
             rate = 3.2
             speed = 1.15 if speed >= 1.15 else 0.9 if speed <= 0.9 else 1.0
         else:
             speed = 1.0  # The native ZONOS3 preview runs at its recorded pace.
-        return preview_passages(chapter, units_per_second=rate, speed=speed)
+        return preview_passages(chapter, units_per_second=rate, speed=speed,
+                                rate_includes_pauses=rate_includes_pauses)
 
     def preview_choices(self, payload, library, voice_catalog):
         chapter = library.payload(payload["book_id"], [payload["chapter_id"]])[0]
         entry = voice_catalog.entry(payload.get("voice_preset_version_id", "")) or {}
-        groups = self._passages(chapter, payload.get("local_engine") or self.default_engine,
-                                entry, payload.get("export"))
-        return {"items": [part.summary(i) for i, part in enumerate(groups, 1)]}
+        engine = payload.get("local_engine") or self.default_engine
+        groups = self._passages(chapter, engine, entry, payload.get("export"))
+        result = {"items": [part.summary(i) for i, part in enumerate(groups, 1)]}
+        if engine == VOXTREAM_ENGINE:
+            result["speaking_rate_sps"] = voxtream3.preview_rate(entry, payload.get("export") or {})
+        return result
 
     @staticmethod
     def _preview_title(chapter):
@@ -829,11 +917,17 @@ class LocalSynthesisEngine:
         requested_engine = str(payload.get("local_engine") or self.default_engine).lower()
         if requested_engine in {"omnivoice", OMNIVOICE_ENGINE}:
             engine = OMNIVOICE_ENGINE
+        elif requested_engine in {FISH_S1_ENGINE, VOXTREAM_ENGINE}:
+            engine = requested_engine
         elif requested_engine in {"libra", LIBRA_ENGINE}:
             engine = LIBRA_ENGINE
         else:
             engine = LOCAL_ENGINE
         if engine == OMNIVOICE_ENGINE and not self.omnivoice_ready:
+            self._unavailable(engine)
+        if engine == FISH_S1_ENGINE and not self.fish_ready:
+            self._unavailable(engine)
+        if engine == VOXTREAM_ENGINE and not self.vox_ready:
             self._unavailable(engine)
         if engine == LOCAL_ENGINE and not self.zonos_ready:
             self._unavailable(engine)
@@ -848,6 +942,10 @@ class LocalSynthesisEngine:
             raise ValueError("服务器离线时只能试听本地音色或 Libra-TTS 内置音色")
         if engine == OMNIVOICE_ENGINE and not entry.get("omnivoice_ready"):
             raise ValueError(f"本地音色「{entry['name']}」缺少 OmniVoice 所需的参考逐字稿")
+        if engine == FISH_S1_ENGINE and not entry.get("transcript_available"):
+            raise ValueError(f"本地音色「{entry['name']}」需要 S1-mini 的参考录音和同名 .txt 逐字稿")
+        if engine == VOXTREAM_ENGINE and not entry.get("audio"):
+            raise ValueError(f"本地音色「{entry['name']}」缺少 VoXtream3 所需的参考录音")
         if engine == LOCAL_ENGINE and not entry["ready"]:
             raise ValueError(f"本地音色「{entry['name']}」{entry['ready_reason']}")
         if engine == LIBRA_ENGINE and not entry.get("libra_ready"):
@@ -946,11 +1044,13 @@ class LocalSynthesisEngine:
         temporary = self.output / f".{artifact_id}.wav"
         audio = self.output / f"{artifact_id}.wav"
         try:
-            if job["_engine"] == OMNIVOICE_ENGINE:
-                generated = self._generate_omnivoice_wav(
+            if job["_engine"] in REFERENCE_ENGINES:
+                generated = self._generate_reference_wav(
+                    job["_engine"],
                     text,
                     entry,
                     job["request"].get("export") or {},
+                    job=job,
                 )
             elif job["_engine"] == LIBRA_ENGINE:
                 generated = self._generate_libra_wav(
@@ -1062,6 +1162,8 @@ class LocalSynthesisEngine:
                 "speaker": job["_entry"]["speaker"],
                 "preset_name": job["_entry"]["name"],
                 "engine": job["_engine"],
+                **({"speaking_rate_changes": job["config"]["speaking_rate_changes"]}
+                   if "speaking_rate_changes" in job["config"] else {}),
             },
             "export": job["request"].get("export") or {},
             "audio_file": audio.name,
@@ -1092,11 +1194,19 @@ class LocalSynthesisEngine:
                 }
             )
 
-    def action(self, identifier, operation):
+    def action(self, identifier, operation, *, speaking_rate_sps=None):
         with self.lock:
             job = self.jobs.get(identifier)
             if not job:
                 raise KeyError("本地试听任务不存在")
+            if operation == "set-speaking-rate":
+                if job["state"] != "running" or "_rate_writer" not in job:
+                    raise ValueError("此任务未开启语速控制或已结束")
+                target = voxtream3.validate_sps(speaking_rate_sps)
+                job["_rate_writer"].write(f"{target}\n".encode("ascii"))
+                job["speaking_rate_sps"] = target
+                job["updated"] = time.time()
+                return identifier
             if operation == "cancel" and job["state"] not in {"succeeded", "failed", "cancelled"}:
                 job["state"] = "cancelling"
                 job["updated"] = time.time()

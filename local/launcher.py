@@ -22,7 +22,10 @@ from urllib.parse import urlsplit, unquote
 import webbrowser
 
 from .library import LocalLibrary
-from .local_synthesis import LOCAL_ENGINE, OMNIVOICE_ENGINE, LocalSynthesisEngine, LocalSynthesisUnavailable
+from .local_synthesis import (
+    FISH_S1_ENGINE, LOCAL_ENGINE, OMNIVOICE_ENGINE, VOXTREAM_ENGINE,
+    LocalSynthesisEngine, LocalSynthesisUnavailable,
+)
 from .minimax_voice_design import DEFAULT_ENDPOINT, MiniMaxError, MiniMaxVoiceDesign
 from .server_library import ServerLibrary
 from .voice_clone import LocalVoiceEncoder
@@ -114,6 +117,10 @@ class LocalVoiceCatalog:
                     code = root / f"{alias}.codes.npy"
                 text = root / f"{audio.stem}.txt"
                 try:
+                    transcript = text.read_text(encoding="utf-8-sig") if text.is_file() else ""
+                except (OSError, UnicodeError):
+                    transcript = ""
+                try:
                     audio_stamp = f"{audio.stat().st_size}:{audio.stat().st_mtime_ns}"
                     code_stamp = (
                         f"{code.stat().st_size}:{code.stat().st_mtime_ns}"
@@ -145,6 +152,7 @@ class LocalVoiceCatalog:
                     "text": text if text.is_file() else None,
                     "ready": ready,
                     "omnivoice_ready": bool(audio.is_file() and text.is_file()),
+                    "transcript_available": has_spoken_content(transcript),
                     "ready_reason": ready_reason,
                     "builtin": builtin,
                 }
@@ -156,6 +164,10 @@ class LocalVoiceCatalog:
             engines.append("zonos3")
         if entry.get("omnivoice_ready"):
             engines.append("omnivoice")
+        if entry.get("transcript_available"):
+            engines.append(FISH_S1_ENGINE)
+        if entry.get("audio"):
+            engines.append(VOXTREAM_ENGINE)
         if entry.get("libra_ready"):
             engines.append("libra")
         return {
@@ -170,7 +182,7 @@ class LocalVoiceCatalog:
             "omnivoice_ready": entry["omnivoice_ready"],
             "engines": engines,
             "audio_filename": entry["audio"].name if entry.get("audio") else "",
-            "transcript_available": bool(entry["text"]),
+            "transcript_available": bool(entry.get("transcript_available")),
             "libra_voice": entry.get("libra_voice", ""),
         }
 
@@ -290,6 +302,9 @@ class LocalVoiceCatalog:
                          and entry.get("omnivoice_ready") and entry["name"] == QINGNIAN_VOICE_NAME), None)
             if omni:
                 defaults[OMNIVOICE_ENGINE] = omni["id"]
+                defaults[VOXTREAM_ENGINE] = omni["id"]
+            if omni and omni["transcript_available"]:
+                defaults[FISH_S1_ENGINE] = omni["id"]
         return {
             **remote,
             "default_preset_ids": defaults,
@@ -787,7 +802,9 @@ class Handler(BaseHTTPRequestHandler):
             if identifier.startswith("local-"):
                 try:
                     payload = self.read_json()
-                    return self.reply(200, {"id": self.server.local_synthesis.action(identifier, payload.get("action", ""))})
+                    return self.reply(200, {"id": self.server.local_synthesis.action(
+                        identifier, payload.get("action", ""), speaking_rate_sps=payload.get("speaking_rate_sps")
+                    )})
                 except (KeyError, ValueError) as exc:
                     return self.reply(409, {"error": {"message": str(exc)}})
         if path.startswith("/api/v1/artifacts/") and self.command == "GET":

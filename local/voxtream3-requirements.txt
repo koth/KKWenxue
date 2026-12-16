@@ -1,0 +1,26 @@
+# Mandarin inference dependencies for voxtream 0.3.0. The full distribution
+# also pulls training, other language frontends, llama.cpp and the Gradio demo.
+torch==2.8.0
+torchaudio==2.8.0
+torchtune==0.4.0
+torchao==0.9.0
+moshi==0.2.13
+transformers==4.57.6
+huggingface_hub==0.36.2
+datasets==2.14.4
+# datasets 2.x imports PyExtensionType, removed in Arrow 21.
+pyarrow==20.0.0
+librosa==0.11.0
+soundfile==0.13.1
+inflect==7.5.0
+g2p-en==2.1.0
+nltk==3.9.1
+setuptools>=70,<81
+silero-vad==6.2.0
+pyloudnorm==0.2.0
+safetensors==0.7.0
+regex>=2026.4.4
+numpy==2.2.6
+pypinyin==0.55.0
+jieba==0.42.1
+espeakng-loader==0.2.4
